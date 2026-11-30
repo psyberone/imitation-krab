@@ -271,7 +271,11 @@ class V050ServiceTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "version_conflict")
         self.assertEqual(
             caught.exception.details,
-            {"expected_version": 999, "current_version": 4},
+            {
+                "expected_version": 999,
+                "current_version": 4,
+                "current_status": "under_review",
+            },
         )
 
         session_without_assignee = self._session(

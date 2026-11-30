@@ -60,6 +60,9 @@ the raw bearer token in model context.
 19. An authenticated mutation revalidates the actor's active state and token
     version after acquiring its SQLite write lock and before replaying or
     committing the operation.
+20. JSON-mode CLI failures preserve bounded structured errors but never include
+    the client's bearer token or Authorization header. Warnings remain on
+    stderr, separate from the single stdout error document.
 
 ## Trust boundaries
 

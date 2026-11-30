@@ -475,7 +475,13 @@ class Service:
                 self._require_claim_version(claim, version)
                 if claim["status"] != "available":
                     raise ServiceError(
-                        409, "already_claimed", "work is not available to claim"
+                        409,
+                        "already_claimed",
+                        "work is not available to claim",
+                        {
+                            "current_status": claim["effective_status"],
+                            "authorized_actors": [],
+                        },
                     )
                 now = self.db.now()
                 cursor = conn.execute(
@@ -504,6 +510,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["effective_status"],
                         },
                     )
                 self.db._audit(
@@ -574,7 +581,13 @@ class Service:
                 self._require_claim_version(claim, version)
                 if claim["status"] != "available":
                     raise ServiceError(
-                        409, "already_claimed", "work is not available to assign"
+                        409,
+                        "already_claimed",
+                        "work is not available to assign",
+                        {
+                            "current_status": claim["effective_status"],
+                            "authorized_actors": [],
+                        },
                     )
                 now = self.db.now()
                 cursor = conn.execute(
@@ -603,6 +616,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["effective_status"],
                         },
                     )
                 self.db._audit(
@@ -661,6 +675,10 @@ class Service:
                         409,
                         "invalid_transition",
                         "only claimed, active, or under-review work can be released",
+                        {
+                            "current_status": effective_status,
+                            "authorized_actors": [],
+                        },
                     )
                 if effective_status == "under_review":
                     self._require_coordinator(project)
@@ -672,6 +690,14 @@ class Service:
                         403,
                         "forbidden",
                         "only the assignee, a coordinator, or an admin may release work",
+                        {
+                            "current_status": effective_status,
+                            "authorized_actors": [
+                                "assignee",
+                                "coordinator",
+                                "admin",
+                            ],
+                        },
                     )
                 previous_assignee = claim["assignee_id"]
                 now = self.db.now()
@@ -694,6 +720,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["effective_status"],
                         },
                     )
                 review_cleared = effective_status == "under_review"
@@ -711,6 +738,7 @@ class Service:
                             {
                                 "expected_version": version,
                                 "current_version": claim["version"],
+                                "current_status": claim["effective_status"],
                             },
                         )
                 self.db._audit(
@@ -781,6 +809,11 @@ class Service:
                             403,
                             "forbidden",
                             "only the assignee may activate claimed work",
+                            {
+                                "current_status": current_status,
+                                "requested_status": status,
+                                "authorized_actors": ["assignee"],
+                            },
                         )
                     stored_status = "active"
                     audit_action = "work_claim.status_changed"
@@ -790,6 +823,11 @@ class Service:
                             403,
                             "forbidden",
                             "only the assignee may submit work for review",
+                            {
+                                "current_status": current_status,
+                                "requested_status": status,
+                                "authorized_actors": ["assignee"],
+                            },
                         )
                     stored_status = "active"
                     audit_action = "work_claim.submitted"
@@ -803,6 +841,9 @@ class Service:
                                 {
                                     "required_roles": ["coordinator", "admin"],
                                     "assignee_may_act": False,
+                                    "current_status": current_status,
+                                    "requested_status": status,
+                                    "authorized_actors": ["coordinator", "admin"],
                                 },
                             )
                         raise ServiceError(
@@ -812,6 +853,9 @@ class Service:
                             {
                                 "required_roles": ["coordinator", "admin"],
                                 "assignee_may_act": False,
+                                "current_status": current_status,
+                                "requested_status": status,
+                                "authorized_actors": ["coordinator", "admin"],
                             },
                         )
                     self._require_coordinator(project)
@@ -822,6 +866,9 @@ class Service:
                         {
                             "operation": "claim-review",
                             "allowed_actions": ["changes_requested", "approved"],
+                            "current_status": current_status,
+                            "requested_status": status,
+                            "authorized_actors": ["coordinator", "admin"],
                         },
                     )
                 else:
@@ -829,6 +876,11 @@ class Service:
                         409,
                         "invalid_transition",
                         "work-claim status transition is not permitted",
+                        {
+                            "current_status": current_status,
+                            "requested_status": status,
+                            "authorized_actors": [],
+                        },
                     )
 
                 cursor = conn.execute(
@@ -859,6 +911,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["effective_status"],
                         },
                     )
 
@@ -951,6 +1004,11 @@ class Service:
                         409,
                         "invalid_transition",
                         "a verdict requires work currently under review",
+                        {
+                            "current_status": claim["effective_status"],
+                            "required_status": "under_review",
+                            "authorized_actors": ["coordinator", "admin"],
+                        },
                     )
                 if claim["assignee_id"] == actor["id"]:
                     raise ServiceError(
@@ -960,6 +1018,8 @@ class Service:
                         {
                             "required_roles": ["coordinator", "admin"],
                             "assignee_may_act": False,
+                            "current_status": claim["effective_status"],
+                            "authorized_actors": ["coordinator", "admin"],
                         },
                     )
                 self._require_coordinator(project)
@@ -1014,6 +1074,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["effective_status"],
                         },
                     )
                 deleted = conn.execute(
@@ -1029,6 +1090,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": version + 1,
+                            "current_status": target_status,
                         },
                     )
                 notification_meta = notification["trusted_metadata"]
@@ -1544,6 +1606,18 @@ class Service:
                 item = self._item_row(
                     conn, project["id"], session_id, item_id, actor["id"]
                 )
+                if item["status"].startswith("closed."):
+                    raise ServiceError(
+                        409,
+                        "already_terminal",
+                        "work item is already terminal",
+                        {
+                            "expected_version": version,
+                            "current_version": item["version"],
+                            "current_status": item["status"],
+                            "requested_status": status,
+                        },
+                    )
                 if item["version"] != version:
                     raise ServiceError(
                         409,
@@ -1552,25 +1626,42 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": item["version"],
+                            "current_status": item["status"],
                         },
                     )
                 transition = (item["status"], status)
-                if actor["id"] == item["recipient_id"]:
-                    allowed = transition in RECIPIENT_TRANSITIONS
+                actor_relationship = (
+                    "recipient"
+                    if actor["id"] == item["recipient_id"]
+                    else "creator"
+                )
+                if actor_relationship == "recipient":
                     notify_user = item["creator_id"]
                 else:
-                    allowed = transition in CREATOR_TRANSITIONS
                     notify_user = item["recipient_id"]
                 if item["completion_policy"] == "receipt":
-                    allowed = (
-                        actor["id"] == item["recipient_id"]
-                        and transition == ("open.pending", "closed.handled")
+                    authorized_actors = (
+                        ["recipient"]
+                        if transition == ("open.pending", "closed.handled")
+                        else []
                     )
+                else:
+                    authorized_actors = []
+                    if transition in CREATOR_TRANSITIONS:
+                        authorized_actors.append("creator")
+                    if transition in RECIPIENT_TRANSITIONS:
+                        authorized_actors.append("recipient")
+                allowed = actor_relationship in authorized_actors
                 if not allowed:
                     raise ServiceError(
                         409,
                         "invalid_transition",
                         "status transition is not permitted for this actor",
+                        {
+                            "current_status": item["status"],
+                            "requested_status": status,
+                            "authorized_actors": authorized_actors,
+                        },
                     )
                 self._enforce_event_limit(
                     conn,
@@ -1597,6 +1688,7 @@ class Service:
                         {
                             "expected_version": version,
                             "current_version": current["version"],
+                            "current_status": current["status"],
                         },
                     )
                 event_seq = self._insert_event(
@@ -2190,7 +2282,10 @@ class Service:
                 403,
                 "forbidden",
                 "project coordinator or admin role required",
-                {"required_roles": ["coordinator", "admin"]},
+                {
+                    "required_roles": ["coordinator", "admin"],
+                    "authorized_actors": ["coordinator", "admin"],
+                },
             )
 
     def _session_membership(
@@ -2249,6 +2344,7 @@ class Service:
                 {
                     "expected_version": expected_version,
                     "current_version": claim["version"],
+                    "current_status": claim["effective_status"],
                 },
             )
 

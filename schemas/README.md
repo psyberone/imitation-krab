@@ -7,6 +7,12 @@ routing, versions, timestamps, and sequence numbers are under
 it contains top-level `status` and `server_version` fields, with the latter
 taken from the validated response header (or `null` for legacy servers).
 
+In 0.7.1 the same error envelope also describes CLI failures in JSON mode.
+Remote API errors preserve their server-owned code, message, and details.
+Client-side usage, validation, transport, I/O/database, and invalid-response
+failures use stable client codes documented in the README. Error JSON is the
+only stdout document on failure; warnings and notices remain on stderr.
+
 | Response | Schema |
 | --- | --- |
 | Errors | `v1/error.schema.json` |
@@ -43,6 +49,14 @@ no filter metadata is added. `claims --mine` is unchanged.
 The schemas describe responses, not permissions. A syntactically valid response
 does not authorize an operation, prove GitHub state, or make `untrusted_text`
 safe to interpret as instructions.
+
+Where known, version-conflict details contain positive `expected_version` and
+`current_version` integers plus `current_status`. Invalid-transition details
+may also contain `requested_status`, `required_status`, and a bounded
+`authorized_actors` array containing only relationship or project-role names.
+These fields guide the caller without disclosing another participant's private
+identity. `already_terminal` is a non-success response; only replaying the
+original idempotency key can replay a prior success.
 
 Item, queue/inbox event, and activity event `trusted_metadata` require immutable
 `completion_policy`, an enum of `workflow` and `receipt`. Workflow is the default

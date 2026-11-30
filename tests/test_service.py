@@ -353,6 +353,14 @@ class ServiceTests(ServiceFixture):
                 "finish-claim-too-early-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "current_status": "active",
+                "requested_status": "done",
+                "authorized_actors": [],
+            },
+        )
 
         submitted = self.service.change_work_status(
             self.bob,
@@ -392,6 +400,10 @@ class ServiceTests(ServiceFixture):
                 "release-claim-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {"current_status": "done", "authorized_actors": []},
+        )
 
     def test_review_requires_an_independent_coordinator_and_is_idempotent(self) -> None:
         _, coordinator_token = self.db.create_user("primary-dev")
@@ -1866,6 +1878,14 @@ class ServiceTests(ServiceFixture):
                 "wrong-actor-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "current_status": "open.pending",
+                "requested_status": "open.in_progress",
+                "authorized_actors": ["recipient"],
+            },
+        )
 
         progress = self.service.change_status(
             self.bob,
@@ -1887,6 +1907,14 @@ class ServiceTests(ServiceFixture):
                 "stale-item-0001",
             )
         self.assertEqual(caught.exception.code, "version_conflict")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "expected_version": 1,
+                "current_version": 2,
+                "current_status": "open.in_progress",
+            },
+        )
 
         review = self.service.change_status(
             self.bob,

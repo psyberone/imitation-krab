@@ -328,7 +328,49 @@ class ResponseSchemaTests(unittest.TestCase):
                 "error": {
                     "code": "version_conflict",
                     "message": "work-claim version has changed",
-                    "details": {"expected_version": 3, "current_version": 4},
+                    "details": {
+                        "expected_version": 3,
+                        "current_version": 4,
+                        "current_status": "under_review",
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "invalid_transition",
+                    "message": "status transition is not permitted for this actor",
+                    "details": {
+                        "current_status": "open.pending",
+                        "requested_status": "open.in_progress",
+                        "authorized_actors": ["recipient"],
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "already_terminal",
+                    "message": "work item is already terminal",
+                    "details": {
+                        "expected_version": 1,
+                        "current_version": 2,
+                        "current_status": "closed.handled",
+                        "requested_status": "closed.handled",
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "transport_error",
+                    "message": "server unavailable: connection refused",
                 }
             },
         )

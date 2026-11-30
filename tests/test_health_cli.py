@@ -124,14 +124,20 @@ class HealthCommandTests(unittest.TestCase):
             with self.subTest(case=repr(case)[:100]):
                 result, output, error, connection = self.run_health(**case)
                 self.assertEqual(result, 1)
-                self.assertEqual(output, "")
-                self.assertIn("error:", error)
-                self.assertNotIn("\x1b", error)
+                document = json.loads(output)
+                self.assertIn(
+                    document["error"]["code"],
+                    {"transport_error", "http_error", "invalid_server_response"},
+                )
+                self.assertNotIn("\x1b", output)
+                self.assertEqual(error, "")
                 connection.return_value.close.assert_called_once_with()
 
     def test_rejects_non_loopback_server(self):
         result, output, error, connection = self.run_health(server="http://example.com")
         self.assertEqual(result, 1)
-        self.assertEqual(output, "")
-        self.assertIn("loopback", error)
+        document = json.loads(output)
+        self.assertEqual(document["error"]["code"], "client_validation_error")
+        self.assertIn("loopback", document["error"]["message"])
+        self.assertEqual(error, "")
         connection.assert_not_called()

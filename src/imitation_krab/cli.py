@@ -59,11 +59,75 @@ CLAIM_STATUS_ALIASES = {
 
 
 class ClientError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "client_validation_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+    def error_document(self) -> dict[str, Any]:
+        error: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.details is not None:
+            error["details"] = self.details
+        return {"error": error}
 
 
 class ServerUnavailable(ClientError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="transport_error")
+
+
+class InvalidServerResponse(ClientError):
+    def __init__(
+        self, message: str, *, http_status: int | None = None
+    ) -> None:
+        details = {"http_status": http_status} if http_status is not None else None
+        super().__init__(
+            message,
+            code="invalid_server_response",
+            details=details,
+        )
+
+
+class RemoteAPIError(ClientError):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None,
+    ) -> None:
+        super().__init__(message, code=code, details=details)
+        self.status = status
+
+    def __str__(self) -> str:
+        suffix = (
+            "; details="
+            + json.dumps(
+                self.details,
+                ensure_ascii=True,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            if self.details is not None
+            else ""
+        )
+        return f"{self.code}: {self.message}{suffix}"
+
+
+class CLIUsageError(ValueError):
     pass
+
+
+class JSONArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CLIUsageError(message)
 
 
 SERVER_VERSION_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z.+-]{0,63}\Z")
@@ -103,7 +167,11 @@ def _health_request(base_url: str) -> dict[str, Any]:
         })
         response = connection.getresponse()
         if response.status != 200:
-            raise ClientError(f"health check failed: HTTP {response.status}")
+            raise ClientError(
+                f"health check failed: HTTP {response.status}",
+                code="http_error",
+                details={"http_status": response.status},
+            )
         raw = response.read(MAX_REQUEST_BYTES + 1)
         version = response.getheader("X-Krab-Version")
     except (OSError, TimeoutError, http.client.HTTPException) as exc:
@@ -111,17 +179,17 @@ def _health_request(base_url: str) -> dict[str, Any]:
     finally:
         connection.close()
     if len(raw) > MAX_REQUEST_BYTES:
-        raise ClientError("server returned an oversized health response")
+        raise InvalidServerResponse("server returned an oversized health response")
     try:
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ClientError("server returned invalid health JSON") from exc
+        raise InvalidServerResponse("server returned invalid health JSON") from exc
     if not isinstance(result, dict) or result.get("status") != "ok":
-        raise ClientError("server returned an unexpected health response")
+        raise InvalidServerResponse("server returned an unexpected health response")
     if version is not None and (
         not isinstance(version, str) or not SERVER_VERSION_RE.fullmatch(version)
     ):
-        raise ClientError("server returned an invalid Krab version")
+        raise InvalidServerResponse("server returned an invalid Krab version")
     return {"status": "ok", "server_version": version}
 
 
@@ -177,29 +245,57 @@ class APIClient:
         if status >= 400:
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-                message = parsed.get("error", {}).get("message", f"HTTP {status}")
-                code = parsed.get("error", {}).get("code", "http_error")
-                details = parsed.get("error", {}).get("details")
-            except (UnicodeError, json.JSONDecodeError, AttributeError):
-                code, message, details = "http_error", f"HTTP {status}", None
-            suffix = (
-                "; details="
-                + json.dumps(
-                    details, ensure_ascii=True, separators=(",", ":"), sort_keys=True
-                )
-                if isinstance(details, dict)
-                else ""
-            )
-            raise ClientError(f"{code}: {message}{suffix}") from None
+                error = parsed["error"]
+                code = error["code"]
+                message = error["message"]
+                details = error.get("details")
+                if (
+                    not isinstance(parsed, dict)
+                    or not isinstance(error, dict)
+                    or not isinstance(code, str)
+                    or not code
+                    or not isinstance(message, str)
+                    or not message
+                    or (details is not None and not isinstance(details, dict))
+                ):
+                    raise TypeError
+            except (
+                UnicodeError,
+                json.JSONDecodeError,
+                KeyError,
+                RecursionError,
+                TypeError,
+                AttributeError,
+            ):
+                raise InvalidServerResponse(
+                    "server returned an invalid error response",
+                    http_status=status,
+                ) from None
+            safe_code = _redact_error_value(code, self.token)
+            safe_message = _redact_error_value(message, self.token)
+            safe_details = _redact_error_value(details, self.token)
+            assert isinstance(safe_code, str)
+            assert isinstance(safe_message, str)
+            assert safe_details is None or isinstance(safe_details, dict)
+            raise RemoteAPIError(
+                status,
+                safe_code,
+                safe_message,
+                safe_details,
+            ) from None
         try:
             result = json.loads(raw.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             retry = (
                 f"; retry with --idempotency-key {request_key}" if request_key else ""
             )
-            raise ClientError(f"server returned invalid JSON{retry}") from exc
+            raise InvalidServerResponse(
+                f"server returned invalid JSON{retry}", http_status=status
+            ) from exc
         if not isinstance(result, dict):
-            raise ClientError("server returned an unexpected response")
+            raise InvalidServerResponse(
+                "server returned an unexpected response", http_status=status
+            )
         return result
 
     def _observe_server_version(self, value: object) -> None:
@@ -225,8 +321,24 @@ class APIClient:
         )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def _redact_error_value(value: Any, secret: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(f"Bearer {secret}", "Bearer [redacted]").replace(
+            secret, "[redacted]"
+        )
+    if isinstance(value, dict):
+        return {
+            _redact_error_value(key, secret): _redact_error_value(item, secret)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_error_value(item, secret) for item in value]
+    return value
+
+
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
+    parser_class = JSONArgumentParser if json_errors else argparse.ArgumentParser
+    parser = parser_class(
         prog="krab",
         description="Local, scoped work mailbox for cooperating software agents",
     )
@@ -586,8 +698,14 @@ def _add_text_source(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    json_errors = "--json" in arguments
+    parser = build_parser(json_errors=json_errors)
+    try:
+        args = parser.parse_args(arguments)
+    except CLIUsageError as exc:
+        _emit_error_document("client_usage_error", str(exc))
+        return 2
     try:
         if args.command == "health":
             result = _health_request(args.server)
@@ -626,9 +744,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _run_client(args, client)
     except KeyboardInterrupt:
+        if args.json:
+            _emit_error_document("interrupted", "operation interrupted")
         return 130
-    except (ClientError, DatabaseError, OSError, ValueError, sqlite3.Error) as exc:
-        _safe_error(str(exc))
+    except ClientError as exc:
+        if args.json:
+            _emit_document(exc.error_document())
+        else:
+            _safe_error(str(exc))
+        return 1
+    except (DatabaseError, sqlite3.Error) as exc:
+        if args.json:
+            _emit_error_document("local_database_error", str(exc))
+        else:
+            _safe_error(str(exc))
+        return 1
+    except OSError as exc:
+        if args.json:
+            _emit_error_document("local_io_error", str(exc))
+        else:
+            _safe_error(str(exc))
+        return 1
+    except ValueError as exc:
+        if args.json:
+            _emit_error_document("client_validation_error", str(exc))
+        else:
+            _safe_error(str(exc))
         return 1
 
 
@@ -1369,6 +1510,26 @@ def _safe_error(message: str) -> None:
     print("error:", file=sys.stderr)
     for line in terminal_lines(message):
         print(line, file=sys.stderr)
+
+
+def _emit_document(payload: dict[str, Any]) -> None:
+    print(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
+
+
+def _emit_error_document(
+    code: str, message: str, details: dict[str, Any] | None = None
+) -> None:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details is not None:
+        error["details"] = details
+    _emit_document({"error": error})
 
 
 def _safe_notice(label: str, message: str) -> None:

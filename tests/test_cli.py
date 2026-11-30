@@ -521,8 +521,227 @@ class CLIBehaviorTests(unittest.TestCase):
             _emit(SimpleNamespace(json=False), {"events": [event]}, kind="queue")
         self.assertIn(f"  in-reply-to {request_id}", output.getvalue().splitlines())
 
-    def test_release_version_is_0_7_0(self) -> None:
-        self.assertEqual(__version__, "0.7.0")
+    def test_release_version_is_0_7_1(self) -> None:
+        self.assertEqual(__version__, "0.7.1")
+
+    def test_json_mode_preserves_remote_error_and_separates_warnings(self) -> None:
+        document = {
+            "error": {
+                "code": "version_conflict",
+                "message": "work-claim version has changed",
+                "details": {
+                    "expected_version": 3,
+                    "current_version": 4,
+                    "current_status": "under_review",
+                },
+            }
+        }
+        output = StringIO()
+        error = StringIO()
+        with (
+            patch("imitation_krab.cli._read_token", return_value=TOKEN),
+            patch("imitation_krab.cli.http.client.HTTPConnection") as connection,
+            redirect_stdout(output),
+            redirect_stderr(error),
+        ):
+            response = connection.return_value.getresponse.return_value
+            response.status = 409
+            response.read.return_value = json.dumps(document).encode()
+            response.getheader.return_value = "0.7.0"
+            result = main(
+                [
+                    "--json",
+                    "--server",
+                    "http://127.0.0.1:8765",
+                    "projects",
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output.getvalue()), document)
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertIn("version mismatch", error.getvalue())
+        self.assertNotIn("version mismatch", output.getvalue())
+
+    def test_json_mode_preserves_server_error_classes(self) -> None:
+        cases = (
+            (
+                400,
+                {
+                    "error": {
+                        "code": "invalid_status",
+                        "message": "unknown status",
+                        "details": {"field": "status"},
+                    }
+                },
+            ),
+            (
+                401,
+                {
+                    "error": {
+                        "code": "unauthorized",
+                        "message": "valid bearer token required",
+                    }
+                },
+            ),
+            (
+                404,
+                {
+                    "error": {
+                        "code": "scope_not_found",
+                        "message": "project scope not found",
+                    }
+                },
+            ),
+            (
+                429,
+                {
+                    "error": {
+                        "code": "rate_limit",
+                        "message": "request rate limit exceeded",
+                        "details": {"limit": 30},
+                    }
+                },
+            ),
+        )
+        for status, document in cases:
+            with self.subTest(status=status, code=document["error"]["code"]):
+                output = StringIO()
+                with (
+                    patch("imitation_krab.cli._read_token", return_value=TOKEN),
+                    patch(
+                        "imitation_krab.cli.http.client.HTTPConnection"
+                    ) as connection,
+                    redirect_stdout(output),
+                    redirect_stderr(StringIO()),
+                ):
+                    response = connection.return_value.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = json.dumps(document).encode()
+                    response.getheader.return_value = __version__
+                    result = main(
+                        [
+                            "--json",
+                            "--server",
+                            "http://127.0.0.1:8765",
+                            "projects",
+                        ]
+                    )
+                self.assertEqual(result, 1)
+                self.assertEqual(json.loads(output.getvalue()), document)
+                self.assertEqual(len(output.getvalue().splitlines()), 1)
+
+    def test_json_mode_has_distinct_client_failure_codes(self) -> None:
+        cases = (
+            (
+                ["--json", "--server", "https://127.0.0.1:8765", "projects"],
+                "client_validation_error",
+                None,
+            ),
+            (
+                ["--json", "--server", "http://127.0.0.1:8765", "projects"],
+                "transport_error",
+                OSError("connection refused"),
+            ),
+        )
+        for arguments, expected_code, request_error in cases:
+            with self.subTest(code=expected_code):
+                output = StringIO()
+                error = StringIO()
+                with (
+                    patch("imitation_krab.cli._read_token", return_value=TOKEN),
+                    patch(
+                        "imitation_krab.cli.http.client.HTTPConnection"
+                    ) as connection,
+                    redirect_stdout(output),
+                    redirect_stderr(error),
+                ):
+                    if request_error is not None:
+                        connection.return_value.request.side_effect = request_error
+                    result = main(arguments)
+                self.assertEqual(result, 1)
+                self.assertEqual(
+                    json.loads(output.getvalue())["error"]["code"], expected_code
+                )
+                self.assertEqual(error.getvalue(), "")
+
+        output = StringIO()
+        with (
+            patch("imitation_krab.cli._read_token", return_value=TOKEN),
+            patch("imitation_krab.cli.http.client.HTTPConnection") as connection,
+            redirect_stdout(output),
+            redirect_stderr(StringIO()),
+        ):
+            response = connection.return_value.getresponse.return_value
+            response.status = 503
+            response.read.return_value = b"not-json"
+            response.getheader.return_value = __version__
+            result = main(
+                [
+                    "--json",
+                    "--server",
+                    "http://127.0.0.1:8765",
+                    "projects",
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "error": {
+                    "code": "invalid_server_response",
+                    "message": "server returned an invalid error response",
+                    "details": {"http_status": 503},
+                }
+            },
+        )
+
+    def test_json_mode_reports_usage_errors_without_argparse_prose(self) -> None:
+        output = StringIO()
+        error = StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            result = main(["--json", "status"])
+
+        self.assertEqual(result, 2)
+        document = json.loads(output.getvalue())
+        self.assertEqual(document["error"]["code"], "client_usage_error")
+        self.assertIn("required", document["error"]["message"])
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertEqual(error.getvalue(), "")
+
+    def test_json_remote_error_redacts_bearer_credentials(self) -> None:
+        leaked = {
+            "error": {
+                "code": f"unauthorized-{TOKEN}",
+                "message": f"rejected Bearer {TOKEN}",
+                "details": {
+                    f"credential-{TOKEN}": f"Bearer {TOKEN}",
+                },
+            }
+        }
+        output = StringIO()
+        with (
+            patch("imitation_krab.cli._read_token", return_value=TOKEN),
+            patch("imitation_krab.cli.http.client.HTTPConnection") as connection,
+            redirect_stdout(output),
+            redirect_stderr(StringIO()),
+        ):
+            response = connection.return_value.getresponse.return_value
+            response.status = 401
+            response.read.return_value = json.dumps(leaked).encode()
+            response.getheader.return_value = __version__
+            result = main(
+                [
+                    "--json",
+                    "--server",
+                    "http://127.0.0.1:8765",
+                    "projects",
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertNotIn(TOKEN, output.getvalue())
+        self.assertIn("[redacted]", output.getvalue())
 
     def test_api_client_serializes_requests_and_rejects_bad_responses(self) -> None:
         client = APIClient(
@@ -555,7 +774,7 @@ class CLIBehaviorTests(unittest.TestCase):
             connection.return_value.close.assert_called_once_with()
 
         failure_cases = (
-            (503, b"not-json", "http_error: HTTP 503"),
+            (503, b"not-json", "server returned an invalid error response"),
             (200, b"not-json", "server returned invalid JSON"),
             (200, b"[]", "server returned an unexpected response"),
         )
@@ -579,6 +798,28 @@ class CLIBehaviorTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ClientError, "invalid port"):
             APIClient("http://localhost:not-a-port", TOKEN)
+
+    def test_api_client_rejects_excessively_nested_json(self) -> None:
+        client = APIClient("http://localhost:9876", TOKEN)
+        for status in (200, 503):
+            with self.subTest(status=status):
+                with (
+                    patch(
+                        "imitation_krab.cli.http.client.HTTPConnection"
+                    ) as connection,
+                    patch(
+                        "imitation_krab.cli.json.loads",
+                        side_effect=RecursionError("too deeply nested"),
+                    ),
+                ):
+                    response = connection.return_value.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = b"{}"
+                    with self.assertRaisesRegex(
+                        ClientError, "server returned (an invalid error|invalid JSON)"
+                    ):
+                        client.request("GET", "/v1/projects")
+                    connection.return_value.close.assert_called_once_with()
 
     def test_api_client_reports_server_version_skew_once_without_polluting_stdout(self) -> None:
         client = APIClient("http://localhost:9876", TOKEN)
@@ -1362,20 +1603,23 @@ class CLIBehaviorTests(unittest.TestCase):
             assert recovered_actor
             self.assertEqual(recovered_actor["token_version"], 2)
 
-            result, _, error = invoke("admin", "user-recover", "dev")
+            result, output, error = invoke("admin", "user-recover", "dev")
             self.assertEqual(result, 1)
-            self.assertIn("use user-rotate", error)
+            self.assertIn("use user-rotate", json.loads(output)["error"]["message"])
+            self.assertEqual(error, "")
 
-            result, _, error = invoke(
+            result, output, error = invoke(
                 "admin", "project-members", "missing-project"
             )
             self.assertEqual(result, 1)
-            self.assertIn("project not found", error)
+            self.assertIn("project not found", json.loads(output)["error"]["message"])
+            self.assertEqual(error, "")
 
-            result, _, error = invoke("admin", "user-create", "owner")
+            result, output, error = invoke("admin", "user-create", "owner")
             self.assertEqual(result, 1)
-            self.assertIn("error:", error)
-            self.assertIn("already exists", error)
+            self.assertEqual(json.loads(output)["error"]["code"], "local_database_error")
+            self.assertIn("already exists", json.loads(output)["error"]["message"])
+            self.assertEqual(error, "")
 
     def test_failed_token_file_delivery_rolls_back_user_and_rotation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1395,7 +1639,7 @@ class CLIBehaviorTests(unittest.TestCase):
             self.assertEqual(invoke("init")[0], 0)
             token_path.write_text("occupied\n", encoding="utf-8")
             token_path.chmod(0o600)
-            result, _, error = invoke(
+            result, output, error = invoke(
                 "admin",
                 "user-create",
                 "owner",
@@ -1403,7 +1647,8 @@ class CLIBehaviorTests(unittest.TestCase):
                 str(token_path),
             )
             self.assertEqual(result, 1)
-            self.assertIn("refusing to overwrite", error)
+            self.assertIn("refusing to overwrite", json.loads(output)["error"]["message"])
+            self.assertEqual(error, "")
 
             db = Database(database_path)
             self.assertEqual(db.list_users()["users"], [])
@@ -1413,7 +1658,7 @@ class CLIBehaviorTests(unittest.TestCase):
                 "imitation_krab.cli.os.write",
                 side_effect=OSError("simulated token write failure"),
             ):
-                result, _, error = invoke(
+                result, output, error = invoke(
                     "admin",
                     "user-create",
                     "owner",
@@ -1421,7 +1666,11 @@ class CLIBehaviorTests(unittest.TestCase):
                     str(token_path),
                 )
             self.assertEqual(result, 1)
-            self.assertIn("simulated token write failure", error)
+            self.assertIn(
+                "simulated token write failure",
+                json.loads(output)["error"]["message"],
+            )
+            self.assertEqual(error, "")
             self.assertFalse(token_path.exists())
             self.assertEqual(db.list_users()["users"], [])
 
@@ -1441,7 +1690,7 @@ class CLIBehaviorTests(unittest.TestCase):
                 "imitation_krab.cli._write_token",
                 side_effect=OSError("simulated delivery failure"),
             ):
-                result, _, error = invoke(
+                result, output, error = invoke(
                     "admin",
                     "user-rotate",
                     "owner",
@@ -1449,7 +1698,11 @@ class CLIBehaviorTests(unittest.TestCase):
                     str(token_path),
                 )
             self.assertEqual(result, 1)
-            self.assertIn("simulated delivery failure", error)
+            self.assertIn(
+                "simulated delivery failure",
+                json.loads(output)["error"]["message"],
+            )
+            self.assertEqual(error, "")
             self.assertIsNotNone(db.authenticate(original_token))
             users = db.list_users()["users"]
             self.assertEqual(users[0]["trusted_metadata"]["token_version"], 1)

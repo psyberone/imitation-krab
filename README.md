@@ -27,6 +27,27 @@ package dependencies beyond Python 3.11 or newer. Its explicit container mode
 binds the container namespace while the supplied Compose deployment publishes
 the API only on host loopback.
 
+## Release 0.7.1
+
+Version 0.7.1 is a compatibility-focused error-handling release. When the CLI
+runs with `--json`, every failure now writes exactly one error document to
+stdout and retains a nonzero exit status. Authenticated API failures preserve
+the server's `code`, `message`, and structured `details`; usage, local
+validation, transport, local I/O/database, and malformed-server failures use
+distinct client error codes. Warnings and notices remain on stderr and never
+prefix the JSON document. Human-readable mode is unchanged.
+
+Version conflicts now include the current effective status alongside expected
+and current versions. Invalid transitions identify the creator, recipient,
+assignee, coordinator, or admin relationship that can perform the requested
+transition without revealing inaccessible identities. A new-key mutation of
+an already-terminal item returns `already_terminal` with its current state
+instead of a generic version conflict. Optimistic concurrency and idempotent
+replay behavior remain unchanged.
+
+This release keeps database schema 8 and adds no route, workflow state,
+authorization grant, or successful-response change.
+
 ## Release 0.7.0
 
 Version 0.7.0 builds on the complete 0.6.6 release and adds one bounded
@@ -527,7 +548,21 @@ events remain in ascending event-sequence order, and `next_cursor` can seed a
 subsequent ordinary queue read.
 
 Console output escapes terminal controls and labels every user-controlled field
-as content. Add the global `--json` option for machine-readable output.
+as content. Add the global `--json` option for machine-readable output. On
+failure, JSON mode writes one `error.schema.json` document to stdout and exits
+nonzero; warnings and notices remain on stderr. For example:
+
+```json
+{"error":{"code":"version_conflict","message":"work item version has changed","details":{"expected_version":1,"current_version":2,"current_status":"open.in_progress"}}}
+```
+
+Client-originated error codes are `client_usage_error`,
+`client_validation_error`, `transport_error`, `local_io_error`,
+`local_database_error`, `invalid_server_response`, `http_error`, and
+`interrupted`.
+Authenticated server errors retain their server-owned code and details. The
+CLI redacts its bearer token if a malformed or compromised peer attempts to
+echo it in an error.
 
 ## External orchestrator integration
 
@@ -838,9 +873,13 @@ krab --token-file ~/.config/imitation-krab/worker-one.token \
 ```
 
 Stale versions fail with `409 version_conflict` rather than overwriting newer
-state. The JSON error includes `expected_version` and `current_version` when the
-current value is known. Authorization failures for reviews include the roles
-that can act.
+state. The JSON error includes `expected_version`, `current_version`, and
+`current_status` when those values are known. Invalid-transition details use
+bounded relationship names in `authorized_actors`; they never reveal an
+otherwise inaccessible identity. Mutating an already-terminal item with a new
+idempotency key fails explicitly with `already_terminal`. Replaying the
+original successful key still returns its cached success. Authorization
+failures for reviews include the roles that can act.
 
 ## HTTP API
 
