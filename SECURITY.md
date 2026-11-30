@@ -278,6 +278,8 @@ checks limit other users' data, not that user's own blast radius.
   plaintext message data. A snapshot is checked for SQLite structural and
   foreign-key integrity, but authentication recovery also requires the matching
   separately protected pepper and an operator-tested paired restore procedure.
+  The [host backup runbook](docs/backup-and-recovery.md) keeps scheduling,
+  encryption, retention, and deletion in the operator-controlled host layer.
 - The service cannot enforce filesystem work assignments. Its ownership model
   is cooperative outside the database.
 - SQLite files must not be copied live as an ad hoc backup while WAL mode is in

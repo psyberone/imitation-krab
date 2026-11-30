@@ -48,6 +48,11 @@ replay behavior remain unchanged.
 This release keeps database schema 8 and adds no route, workflow state,
 authorization grant, or successful-response change.
 
+The host-owned [backup and paired-recovery runbook](docs/backup-and-recovery.md)
+documents encrypted off-volume snapshots, visible bounded retention, macOS and
+systemd scheduling, failure observation, and an isolated credential-compatible
+restore drill. Scheduling remains outside the Krab daemon.
+
 ## Release 0.7.0
 
 Version 0.7.0 builds on the complete 0.6.6 release and adds one bounded
@@ -351,7 +356,9 @@ deleted and the command fails.
 The database snapshot is not a complete authentication recovery artifact by
 itself: its token digests require the matching pepper from the separately
 protected pepper volume. Keep and test a separately protected paired recovery
-procedure without combining the pepper into ordinary database backups.
+procedure without combining the pepper into ordinary database backups. The
+[host-scheduled backup and paired-recovery runbook](docs/backup-and-recovery.md)
+provides a macOS-first reference recipe and an isolated restore drill.
 
 `docker compose down` removes containers and the network but retains state.
 For a complete, irreversible reset, activate the admin profile so Compose also

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -1562,6 +1563,52 @@ class ServiceTests(ServiceFixture):
         ):
             self.db.backup(failed_path)
         self.assertFalse(failed_path.exists())
+
+    def test_backup_and_matching_pepper_restore_credentials(self) -> None:
+        recovery_root = Path(self.temporary.name) / "isolated-recovery"
+        recovery_root.mkdir(mode=0o700)
+        recovery_root.chmod(0o700)
+        backup_path = recovery_root / "krab.db"
+        recovered_pepper = recovery_root / "pepper.key"
+
+        self.db.backup(backup_path)
+        recovered_pepper.write_bytes(self.db.pepper_path.read_bytes())
+        recovered_pepper.chmod(0o600)
+
+        restored = Database(backup_path, recovered_pepper)
+        actor = restored.authenticate(self.alice_token)
+        self.assertIsNotNone(actor)
+        assert actor
+        self.assertEqual(actor["handle"], "alice")
+        with closing(restored.connect_read_only()) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA quick_check").fetchone()[0], "ok"
+            )
+            self.assertEqual(
+                connection.execute("PRAGMA foreign_key_check").fetchall(), []
+            )
+
+        wrong_pepper = recovery_root / "wrong-pepper.key"
+        wrong_pepper.write_bytes(b"x" * 32)
+        wrong_pepper.chmod(0o600)
+        self.assertIsNone(
+            Database(backup_path, wrong_pepper).authenticate(self.alice_token)
+        )
+
+    def test_host_backup_reference_script_has_valid_shell_syntax(self) -> None:
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "docs"
+            / "examples"
+            / "krab-host-backup.sh"
+        )
+        completed = subprocess.run(
+            ["/bin/sh", "-n", str(script)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_backup_rejects_and_removes_foreign_key_corruption(self) -> None:
         conn = self.db.connect()
