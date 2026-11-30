@@ -521,8 +521,8 @@ class CLIBehaviorTests(unittest.TestCase):
             _emit(SimpleNamespace(json=False), {"events": [event]}, kind="queue")
         self.assertIn(f"  in-reply-to {request_id}", output.getvalue().splitlines())
 
-    def test_release_version_is_0_7_1(self) -> None:
-        self.assertEqual(__version__, "0.7.1")
+    def test_release_version_is_0_8_0(self) -> None:
+        self.assertEqual(__version__, "0.8.0")
 
     def test_json_mode_preserves_remote_error_and_separates_warnings(self) -> None:
         document = {
@@ -971,6 +971,54 @@ class CLIBehaviorTests(unittest.TestCase):
                         "PATCH",
                         f"{claim_base}/{CLAIM_ID}/status",
                         {"payload": {"status": "active", "expected_version": 4}},
+                    ),
+                ),
+                (
+                    [
+                        "claim-status",
+                        CLAIM_ID,
+                        "held",
+                        "--project",
+                        project,
+                        "--kind",
+                        "issue",
+                        "--expected-version",
+                        "5",
+                    ],
+                    (
+                        "PATCH",
+                        f"{claim_base}/{CLAIM_ID}/status",
+                        {"payload": {"status": "held", "expected_version": 5}},
+                    ),
+                ),
+                (
+                    [
+                        "claim-submit",
+                        CLAIM_ID,
+                        "--project",
+                        project,
+                        "--kind",
+                        "issue",
+                        "--session",
+                        SESSION_ID,
+                        "--to",
+                        "reviewer",
+                        "--expected-version",
+                        "5",
+                        "--body-file",
+                        str(body_file),
+                    ],
+                    (
+                        "POST",
+                        f"{claim_base}/{CLAIM_ID}/submit",
+                        {
+                            "payload": {
+                                "to": "reviewer",
+                                "expected_version": 5,
+                                "session_id": SESSION_ID,
+                                "body": "From a file",
+                            }
+                        },
                     ),
                 ),
                 (
@@ -1896,6 +1944,17 @@ class CLIBehaviorTests(unittest.TestCase):
         )
         self.assertIn("review approved round=2", review)
         self.assertIn("linked issue owner/repository#7", review)
+
+        submission = render(
+            {
+                "trusted_metadata": {"action": "submitted", "review_round": 2},
+                "claim": claim_payload(),
+                "notification": item_payload(),
+            },
+            "submission",
+        )
+        self.assertIn("submission submitted round=2", submission)
+        self.assertIn("linked issue owner/repository#7", submission)
 
         detail = render(
             {

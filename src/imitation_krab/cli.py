@@ -53,6 +53,7 @@ CLAIM_STATUS_ALIASES = {
     "available": "available",
     "claimed": "claimed",
     "active": "active",
+    "held": "held",
     "under-review": "under_review",
     "done": "done",
 }
@@ -469,12 +470,25 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     claim_release.add_argument("--expected-version", type=int, required=True)
 
     claim_status = sub.add_parser(
-        "claim-status", help="activate or submit assigned work"
+        "claim-status", help="activate, hold, resume, or submit assigned work"
     )
     claim_status.add_argument("claim_id")
-    claim_status.add_argument("status", choices=["active", "under-review"])
+    claim_status.add_argument(
+        "status", choices=["active", "held", "under-review"]
+    )
     _add_claim_scope_args(claim_status)
     claim_status.add_argument("--expected-version", type=int, required=True)
+
+    claim_submit = sub.add_parser(
+        "claim-submit",
+        help="atomically submit work and notify one named coordinator or admin",
+    )
+    claim_submit.add_argument("claim_id")
+    _add_claim_scope_args(claim_submit)
+    claim_submit.add_argument("--session", required=True)
+    claim_submit.add_argument("--to", required=True)
+    claim_submit.add_argument("--expected-version", type=int, required=True)
+    _add_text_source(claim_submit, "body", required=True)
 
     claim_review = sub.add_parser(
         "claim-review",
@@ -605,6 +619,7 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         claim_assign,
         claim_release,
         claim_status,
+        claim_submit,
         claim_review,
         session_create,
         session_close,
@@ -951,6 +966,18 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             },
         )
         _emit(args, result, kind="claim")
+    elif command == "claim-submit":
+        result = client.request(
+            "POST",
+            _claim_path(args) + "/submit",
+            payload={
+                "to": args.to,
+                "expected_version": args.expected_version,
+                "session_id": args.session,
+                "body": _text_argument(args, "body"),
+            },
+        )
+        _emit(args, result, kind="submission")
     elif command == "claim-review":
         result = client.request(
             "POST",
@@ -1422,6 +1449,12 @@ def _emit(
     if kind == "review":
         meta = payload["trusted_metadata"]
         print(f"review {meta['action']} round={meta['review_round']}")
+        _print_claim(payload["claim"])
+        _print_item(payload["notification"])
+        return
+    if kind == "submission":
+        meta = payload["trusted_metadata"]
+        print(f"submission {meta['action']} round={meta['review_round']}")
         _print_claim(payload["claim"])
         _print_item(payload["notification"])
         return

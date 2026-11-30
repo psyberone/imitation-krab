@@ -1125,6 +1125,73 @@ class HTTPAPITests(unittest.TestCase):
                 self.assertEqual(status, 400, invalid)
                 self.assertEqual(invalid["error"]["code"], code)
 
+    def test_http_claim_submit_atomically_notifies_named_reviewer(self) -> None:
+        issue_path = "/v1/projects/project-one/issues"
+        status, session, _ = self.request(
+            "POST",
+            "/v1/projects/project-one/sessions",
+            self.primary_token,
+            {"label": "Atomic submit", "participants": ["bob"]},
+            key="http-submit-session-0001",
+        )
+        self.assertEqual(status, 201, session)
+        session_id = session["trusted_metadata"]["session_id"]
+        status, imported, _ = self.request(
+            "POST",
+            f"{issue_path}/import",
+            self.primary_token,
+            {"external_ids": ["owner/repository#submit"]},
+            key="http-submit-import-0001",
+        )
+        self.assertEqual(status, 200, imported)
+        claim_id = imported["created"][0]["trusted_metadata"]["claim_id"]
+        status, _, _ = self.request(
+            "POST",
+            f"{issue_path}/{claim_id}/assign",
+            self.primary_token,
+            {"assignee": "bob", "expected_version": 1},
+            key="http-submit-assign-0001",
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request(
+            "PATCH",
+            f"{issue_path}/{claim_id}/status",
+            self.bob_token,
+            {"status": "active", "expected_version": 2},
+            key="http-submit-active-0001",
+        )
+        self.assertEqual(status, 200)
+
+        status, submitted, _ = self.request(
+            "POST",
+            f"{issue_path}/{claim_id}/submit",
+            self.bob_token,
+            {
+                "to": "primary-dev",
+                "session_id": session_id,
+                "expected_version": 3,
+                "body": "Candidate is ready for review.",
+            },
+            key="http-submit-atomic-0001",
+        )
+        self.assertEqual(status, 200, submitted)
+        self.assertEqual(submitted["trusted_metadata"]["action"], "submitted")
+        self.assertEqual(
+            submitted["claim"]["trusted_metadata"]["status"], "under_review"
+        )
+        notification = submitted["notification"]["trusted_metadata"]
+        self.assertEqual(notification["recipient"]["handle"], "primary-dev")
+        self.assertEqual(notification["completion_policy"], "receipt")
+
+        status, inbox, _ = self.request(
+            "GET", "/v1/projects/project-one/inbox?unread=1", self.primary_token
+        )
+        self.assertEqual(status, 200, inbox)
+        self.assertEqual(
+            [event["trusted_metadata"]["item_id"] for event in inbox["events"]],
+            [submitted["trusted_metadata"]["notification_item_id"]],
+        )
+
     def test_mutation_requires_idempotency_key(self) -> None:
         body = json.dumps({"label": "No key", "participants": ["alice"]}).encode()
         status, data, _ = self.request(

@@ -16,9 +16,11 @@ Each project also has two shared claim queues: issues and pull requests. They
 are filtered views over one small local registry, not GitHub integration.
 Project coordinators and admins can register or additively import opaque
 external identifiers and assign available work. Members can atomically claim
-available work for themselves and submit completed work for independent
-review. A different coordinator or admin returns it for changes or approves
-and completes it while atomically sending the assignee a linked verdict item.
+available work for themselves and explicitly submit completed work to one
+named coordinator or admin in one shared session. The claim transition and
+linked review-request delivery commit atomically. A different coordinator or
+admin returns it for changes or approves and completes it while atomically
+sending the assignee a linked verdict item.
 A work item may independently carry one immutable link to a registry entry and
 one participant-private link to the exact earlier item it answers.
 
@@ -26,6 +28,30 @@ The v0 daemon binds to `127.0.0.1` by default, uses SQLite, and has no runtime
 package dependencies beyond Python 3.11 or newer. Its explicit container mode
 binds the container namespace while the supplied Compose deployment publishes
 the API only on host loopback.
+
+## Release 0.8.0
+
+Version 0.8.0 adds two bounded claim-lifecycle operations. An assigned active
+claim may enter `held`, resume to `active`, or be released to `available`.
+`held` is descriptive state, not a lock: it has no owner, reason, dependency,
+deadline, or automatic transition. The assignee, a coordinator, or an admin
+may hold or resume it. Submission still requires active work.
+
+The new `claim-submit` command atomically changes one active claim to
+`under_review` and sends one claim-linked receipt item to an explicitly named
+coordinator or admin in an explicitly named active session. Krab does not
+select a reviewer, broadcast, subscribe users, or inspect a forge. The caller
+must be the assignee; both participants must share the selected session; the
+recipient must have a review-capable project role; self-routing is rejected.
+The version check, review-round increment, notification, delivery, audit entry,
+and idempotency result succeed or roll back together.
+
+The legacy `claim-status ... under-review` transition remains compatible but
+does not create a notification. New automation should use `claim-submit`.
+This release migrates schema 8 to schema 9 by rebuilding only the claim table
+and preserving claim IDs, assignments, versions, review rounds, links,
+indexes, and triggers. Strict consumers must accept `held` in the published
+claim status enum before the server is upgraded.
 
 ## Release 0.7.1
 
@@ -156,10 +182,9 @@ machine-readable stdout.
 
 Other audit follow-ups remain candidates, not commitments: response-schema
 completion, CLI/HTTP consistency, audit-history completion, resource and
-migration headroom, and remaining state-directory hardening. They remain
-outside 0.7.0 and may enter a later point release only when directly required
-by the bounded Magic Glass Box integration or accepted as a small, low-risk
-correctness fix.
+migration headroom, and remaining state-directory hardening. They are not
+implied by 0.8.0 and may enter a later point release only when directly required
+by a bounded integration or accepted as a small, low-risk correctness fix.
 
 ## Security boundary
 
@@ -248,7 +273,7 @@ This checks only that the daemon responds to the health endpoint. It does not
 establish database readiness, authentication, project access, or overall
 operability; it is not a readiness probe.
 
-On success, JSON contains `{"status":"ok","server_version":"0.7.1"}`,
+On success, JSON contains `{"status":"ok","server_version":"0.8.0"}`,
 as defined by [`schemas/v1/health.schema.json`](schemas/v1/health.schema.json).
 `server_version` is the validated `X-Krab-Version` response header, or `null`
 for legacy servers that omit it. The probe honors `KRAB_SERVER` and `--server`,
@@ -320,14 +345,14 @@ docker compose ps
 curl --fail --silent http://127.0.0.1:8765/v1/health
 ```
 
-New images migrate an existing schema 1 through 7 database to schema 8 at
+New images migrate an existing schema 1 through 8 database to schema 9 at
 startup without deleting users, projects, sessions, messages, or claims. Take
 a verified backup before updating, then rebuild and recreate the service
 container:
 
 ```console
 docker compose --profile admin run --rm krab-admin \
-  admin backup "/var/lib/imitation-krab/backups/krab-before-v8.db"
+  admin backup "/var/lib/imitation-krab/backups/krab-before-v9.db"
 docker compose build --pull
 docker compose up --detach --force-recreate krab
 ```
@@ -431,8 +456,8 @@ Project roles are deliberately fixed:
 
 | Role | Project capabilities |
 | --- | --- |
-| `member` | Read claim queues, self-claim, activate or submit assigned work, release claimed/active work, and participate in sessions |
-| `coordinator` | Member capabilities plus claim creation/import, explicit assignment, atomic review of another assignee's work, and stale/review-claim release |
+| `member` | Read claim queues, self-claim, activate/hold/resume assigned work, explicitly submit it to a reviewer, release claimed/active/held work, and participate in sessions |
+| `coordinator` | Member capabilities plus claim creation/import, explicit assignment, hold/resume override, atomic review of another assignee's work, and stale/review-claim release |
 | `admin` | Coordinator capabilities plus project-level override such as closing another creator's completed session by known ID |
 
 No role can create users, rotate credentials, or change membership over HTTP.
@@ -644,6 +669,9 @@ krab --token-file ~/.config/imitation-krab/primary-dev.token \
   issues --project imitation-krab --status under-review
 
 krab --token-file ~/.config/imitation-krab/primary-dev.token \
+  issues --project imitation-krab --status held
+
+krab --token-file ~/.config/imitation-krab/primary-dev.token \
   prs --project imitation-krab --status active --assignee worker-one
 
 krab issues --project imitation-krab --external-id 'psyberone/imitation-krab#42'
@@ -658,6 +686,8 @@ never widen project or claim-kind visibility. External-ID matching uses the
 stored, case-sensitive identifier without partial matching, normalization, or
 URL parsing. A match returns at most one claim per project and kind; a miss
 returns a successful empty list. This filter does not change `claims --mine`.
+Unfiltered queues group effective state in this order: `under_review`, `active`,
+`held`, `claimed`, `available`, then terminal claims.
 
 HTTP queue reads accept the same `external_id` query parameter. Percent-encode
 reserved characters, especially `#` (as `%23`), for example:
@@ -723,14 +753,17 @@ krab --token-file ~/.config/imitation-krab/worker-one.token \
   --project imitation-krab --kind issue --expected-version 2
 
 krab --token-file ~/.config/imitation-krab/worker-one.token \
-  claim-status clm_0123456789abcdef0123456789abcdef under-review \
-  --project imitation-krab --kind issue --expected-version 3
+  claim-submit clm_0123456789abcdef0123456789abcdef \
+  --project imitation-krab --kind issue \
+  --session ses_0123456789abcdef0123456789abcdef \
+  --to primary-dev --expected-version 3 --body-file submission.txt
 ```
 
-The assigned worker has now handed off version 4. A different coordinator or
-admin reviews it. The verdict body is sanitized as untrusted content, and the
-state change plus linked delivery to the assignee commit in one transaction.
-They can request changes:
+`claim-submit` names exactly one active coordinator or admin who shares the
+session with the assignee. It creates a claim-linked receipt item and hands off
+version 4 in one transaction. A different coordinator or admin reviews it. The
+verdict body remains untrusted content, and the state change plus linked
+delivery to the assignee commit in one transaction. They can request changes:
 
 ```console
 krab --token-file ~/.config/imitation-krab/primary-dev.token \
@@ -740,7 +773,18 @@ krab --token-file ~/.config/imitation-krab/primary-dev.token \
   --expected-version 4 --body-file review.txt
 ```
 
-After the assignee resubmits, the reviewer can approve and complete it:
+After requested changes return the claim to active at version 5, the assignee
+resubmits with the same explicit routing contract:
+
+```console
+krab --token-file ~/.config/imitation-krab/worker-one.token \
+  claim-submit clm_0123456789abcdef0123456789abcdef \
+  --project imitation-krab --kind issue \
+  --session ses_0123456789abcdef0123456789abcdef \
+  --to primary-dev --expected-version 5 --body-file resubmission.txt
+```
+
+The reviewer can then approve and complete version 6:
 
 ```console
 krab --token-file ~/.config/imitation-krab/primary-dev.token \
@@ -750,16 +794,24 @@ krab --token-file ~/.config/imitation-krab/primary-dev.token \
   --expected-version 6 --body-file approval.txt
 ```
 
-The fixed lifecycle is
-`available → claimed → active → under_review → done`, with
-`under_review → active` representing requested changes. Direct
-`active → done` is rejected. The assignee cannot review or approve their own
+The fixed lifecycle is `available → claimed → active → under_review → done`,
+with the reversible side state `active ↔ held` and
+`under_review → active` representing requested changes. Direct `active → done`,
+`claimed → held`, and `held → under_review` are rejected. Resume held work to
+active before submitting it. The assignee cannot review or approve their own
 claim, even if that identity is also a coordinator or admin.
-The assignee can release `claimed` or `active` work back to `available`; a
-project coordinator or admin can also release `under_review` work, atomically
-clearing the review marker. `done` is terminal. Every claim, assignment,
-release, and status mutation requires the version last observed, and competing
-attempts produce one winner.
+
+The assignee, a coordinator, or an admin can hold or resume active assigned
+work using `claim-status CLAIM held|active`. A hold has no structured reason or
+`waiting_on` relation and grants no reservation authority. If context is
+useful, send an ordinary claim-linked message separately. It remains private
+to its two participants and does not alter the claim lifecycle.
+
+The assignee can release `claimed`, `active`, or `held` work back to
+`available`; a project coordinator or admin can do the same and can also
+release `under_review` work, atomically clearing the review marker. `done` is
+terminal. Every claim, assignment, release, and status mutation requires the
+version last observed, and competing attempts produce one winner.
 
 Each submission increments a server-owned review round. Inspect its narrow,
 trusted transition history with:
@@ -769,16 +821,20 @@ krab claim-show clm_0123456789abcdef0123456789abcdef \
   --project imitation-krab --kind issue
 ```
 
-The history exposes only allowlisted submission/verdict metadata. Verdict prose
-remains in the linked private item. Claims do not gain labels, priorities,
-dependencies, reservations, or arbitrary notifications, and Krab neither
-queries nor mutates GitHub.
+The history exposes only allowlisted submission/verdict metadata, including
+the linked notification ID for atomic submissions. Submission and verdict
+prose remain in their linked private items. The older
+`claim-status CLAIM under-review` transition remains available for compatible
+clients but sends no review request; new clients should use `claim-submit`.
+Claims do not gain labels, priorities, dependencies, reservations, or arbitrary
+notifications, and Krab neither queries nor mutates GitHub.
 
 Link a message at creation time with `send --claim clm_...`. The link, project,
 kind, and external identifier are immutable. Claim state and message status are
 independent: neither lifecycle silently changes the other. The CLI prints a
-notice for linked sends because an ordinary message is not a review verdict;
-use `claim-review` for an atomic verdict, claim transition, and notification.
+notice for linked sends because an ordinary message is not a claim transition;
+use `claim-submit` for an atomic review request and `claim-review` for an atomic
+verdict.
 
 ## Bind an exact reply
 
@@ -857,8 +913,9 @@ normal idempotency key, optimistic version check, event, and creator delivery.
 No note is required. Explicitly handle, then acknowledge the inbox separately:
 reading, polling, replying, and `inbox-ack` do not handle an item.
 
-Linked claims retain their independent lifecycle. Atomic `claim-review` verdict
-notifications use receipt policy because the claim owns the review workflow.
+Linked claims retain their independent lifecycle. Atomic `claim-submit` review
+requests and `claim-review` verdict notifications use receipt policy because
+the claim owns the review workflow.
 Item, queue, inbox, and activity metadata expose effective `completion_policy`.
 The per-creator/recipient/session route bound remains 100 open items, shared by
 both policies. A creator's `queue_limit` error includes only
@@ -867,8 +924,10 @@ both policies. A creator's `queue_limit` error includes only
 Schema 7 introduced completion policy by rebuilding the items table
 transactionally. Schema 8 adds the nullable reply link in place. Both
 migrations preserve IDs, versions, claim links, indexes, triggers, history, and
-deliveries. Foreign-key integrity is checked before commit; a failed migration
-rolls back the schema and data.
+deliveries. Schema 9 rebuilds the claim table to add `held` while preserving
+IDs, assignees, versions, review rounds, message links, indexes, and triggers.
+Foreign-key integrity is checked before commit; a failed migration rolls back
+the schema and data.
 
 Every update includes the version last observed by the caller:
 
@@ -911,6 +970,7 @@ POST  /v1/projects/{project}/issues/import
 POST  /v1/projects/{project}/issues/{claim}/assign
 POST  /v1/projects/{project}/issues/{claim}/claim
 POST  /v1/projects/{project}/issues/{claim}/release
+POST  /v1/projects/{project}/issues/{claim}/submit
 POST  /v1/projects/{project}/issues/{claim}/review
 GET   /v1/projects/{project}/issues/{claim}
 PATCH /v1/projects/{project}/issues/{claim}/status
@@ -921,6 +981,7 @@ POST  /v1/projects/{project}/pull-requests/import
 POST  /v1/projects/{project}/pull-requests/{claim}/assign
 POST  /v1/projects/{project}/pull-requests/{claim}/claim
 POST  /v1/projects/{project}/pull-requests/{claim}/release
+POST  /v1/projects/{project}/pull-requests/{claim}/submit
 POST  /v1/projects/{project}/pull-requests/{claim}/review
 GET   /v1/projects/{project}/pull-requests/{claim}
 PATCH /v1/projects/{project}/pull-requests/{claim}/status
@@ -940,6 +1001,12 @@ POST  /v1/projects/{project}/sessions/{session}/items/{item}/notify
 GET   /v1/projects/{project}/sessions/{session}/queue?after=0&limit=50&wait=30
 GET   /v1/projects/{project}/sessions/{session}/queue?latest=1&limit=50
 ```
+
+The claim-submit request body is exactly `to`, `session_id`,
+`expected_version`, and `body`. `to` is a handle, not a user ID. The response
+uses [`submission-result.schema.json`](schemas/v1/submission-result.schema.json)
+and contains the updated claim plus the linked receipt notification. The issue
+and pull-request routes have identical behavior within their own claim kind.
 
 Session queue and project activity cursors are caller supplied. The project
 inbox additionally has an explicit durable cursor per authenticated user and
@@ -1014,11 +1081,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 The suite exercises the service and complete HTTP handler through local socket
 pairs, so it does not require permission to bind a network port.
 
-Focused receipt-policy authority, migration, and lifecycle checks (also suitable
-for an operator's focused mutation run):
+Focused receipt-policy authority, migration, and claim-lifecycle checks (also
+suitable for an operator's focused mutation run):
 
 ```console
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests python3 -m unittest test_receipt test_v050.V050ServiceTests.test_review_verdict_is_atomic_idempotent_and_has_round_history -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_v080.py' -v
 ```
 
 Coverage is measured with branch tracking and must remain at or above 85%:

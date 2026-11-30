@@ -413,11 +413,11 @@ class ReplyBindingTests(ServiceFixture):
 
         self.db.initialize()
         self.db.initialize()
-        self.assertEqual(SCHEMA_VERSION, 8)
+        self.assertEqual(SCHEMA_VERSION, 9)
         conn = self.db.connect()
         try:
             self.assertEqual(
-                conn.execute("SELECT version FROM schema_meta").fetchone()[0], 8
+                conn.execute("SELECT version FROM schema_meta").fetchone()[0], 9
             )
             row = conn.execute(
                 "SELECT in_reply_to_item_id FROM items WHERE id = ?", (existing,)

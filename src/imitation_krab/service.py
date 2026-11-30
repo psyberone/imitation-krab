@@ -68,8 +68,8 @@ CREATOR_TRANSITIONS = {
 }
 
 WORK_KINDS = {"issue", "pull_request"}
-WORK_STATUSES = {"available", "claimed", "active", "under_review", "done"}
-WORK_STATUS_TARGETS = {"active", "under_review", "done"}
+WORK_STATUSES = {"available", "claimed", "active", "held", "under_review", "done"}
+WORK_STATUS_TARGETS = {"active", "held", "under_review", "done"}
 COORDINATION_ROLES = {"coordinator", "admin"}
 
 
@@ -208,9 +208,10 @@ class Service:
                     CASE
                         WHEN review.claim_id IS NOT NULL THEN 0
                         WHEN wc.status = 'active' THEN 1
-                        WHEN wc.status = 'claimed' THEN 2
-                        WHEN wc.status = 'available' THEN 3
-                        ELSE 4
+                        WHEN wc.status = 'held' THEN 2
+                        WHEN wc.status = 'claimed' THEN 3
+                        WHEN wc.status = 'available' THEN 4
+                        ELSE 5
                     END,
                     wc.updated_at DESC,
                     wc.id
@@ -670,11 +671,13 @@ class Service:
                 claim = self._work_claim_row(conn, project["id"], kind, claim_id)
                 self._require_claim_version(claim, version)
                 effective_status = claim["effective_status"]
-                if effective_status not in {"claimed", "active", "under_review"}:
+                if effective_status not in {
+                    "claimed", "active", "held", "under_review"
+                }:
                     raise ServiceError(
                         409,
                         "invalid_transition",
-                        "only claimed, active, or under-review work can be released",
+                        "only claimed, active, held, or under-review work can be released",
                         {
                             "current_status": effective_status,
                             "authorized_actors": [],
@@ -707,7 +710,7 @@ class Service:
                     SET assignee_id = NULL, status = 'available',
                         version = version + 1, updated_at = ?
                     WHERE id = ? AND project_id = ? AND kind = ? AND version = ?
-                      AND status IN ('claimed', 'active')
+                      AND status IN ('claimed', 'active', 'held')
                     """,
                     (now, claim_id, project["id"], kind, version),
                 )
@@ -751,6 +754,9 @@ class Service:
                         "kind": kind,
                         "previous_assignee_id": previous_assignee,
                         "review_cleared": review_cleared,
+                        "from_status": effective_status,
+                        "to_status": "available",
+                        "version": version + 1,
                     },
                 )
                 updated = self._work_claim_row(conn, project["id"], kind, claim_id)
@@ -785,7 +791,7 @@ class Service:
             raise ServiceError(
                 400,
                 "invalid_status",
-                "status must be active, under_review, or done",
+                "status must be active, held, under_review, or done",
             )
         version = self._valid_expected_version(payload["expected_version"])
         key = self._valid_idempotency_key(idempotency_key)
@@ -813,6 +819,48 @@ class Service:
                                 "current_status": current_status,
                                 "requested_status": status,
                                 "authorized_actors": ["assignee"],
+                            },
+                        )
+                    stored_status = "active"
+                    audit_action = "work_claim.status_changed"
+                elif current_status == "active" and status == "held":
+                    if (
+                        claim["assignee_id"] != actor["id"]
+                        and project["role"] not in COORDINATION_ROLES
+                    ):
+                        raise ServiceError(
+                            403,
+                            "forbidden",
+                            "only the assignee, a coordinator, or an admin may hold work",
+                            {
+                                "current_status": current_status,
+                                "requested_status": status,
+                                "authorized_actors": [
+                                    "assignee",
+                                    "coordinator",
+                                    "admin",
+                                ],
+                            },
+                        )
+                    stored_status = "held"
+                    audit_action = "work_claim.status_changed"
+                elif current_status == "held" and status == "active":
+                    if (
+                        claim["assignee_id"] != actor["id"]
+                        and project["role"] not in COORDINATION_ROLES
+                    ):
+                        raise ServiceError(
+                            403,
+                            "forbidden",
+                            "only the assignee, a coordinator, or an admin may resume work",
+                            {
+                                "current_status": current_status,
+                                "requested_status": status,
+                                "authorized_actors": [
+                                    "assignee",
+                                    "coordinator",
+                                    "admin",
+                                ],
                             },
                         )
                     stored_status = "active"
@@ -939,10 +987,174 @@ class Service:
                             if status == "under_review"
                             else claim["review_round"]
                         ),
+                        "version": version + 1,
                     },
                 )
                 updated = self._work_claim_row(conn, project["id"], kind, claim_id)
                 return 200, self._serialize_work_claim(updated, project_key)
+
+            result = self._idempotent(
+                conn, actor["id"], key, operation, canonical, mutate
+            )
+            conn.commit()
+            return result
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def submit_work(
+        self,
+        actor: dict[str, Any],
+        project_key: str,
+        kind: str,
+        claim_id: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> MutationResult:
+        project_key = self._valid_project_key(project_key)
+        kind = self._valid_work_kind(kind)
+        claim_id = self._valid_object_id(claim_id, "clm")
+        self._require_fields(
+            payload,
+            required={"to", "expected_version", "session_id", "body"},
+        )
+        recipient_handle = self._valid_handle(payload["to"])
+        version = self._valid_expected_version(payload["expected_version"])
+        session_id = self._valid_object_id(payload["session_id"], "ses")
+        body = self._sanitized_text(
+            payload["body"], field="body", max_bytes=MAX_BODY_BYTES
+        )
+        key = self._valid_idempotency_key(idempotency_key)
+        canonical = {
+            "to": recipient_handle,
+            "expected_version": version,
+            "session_id": session_id,
+            "body": body.text,
+        }
+        operation = f"work_claim.submit:{project_key}:{kind}:{claim_id}"
+        conn = self.db.connect()
+        try:
+            self._begin_actor_mutation(conn, actor)
+
+            def mutate() -> tuple[int, dict[str, Any]]:
+                project = self._project_membership(conn, actor["id"], project_key)
+                claim = self._work_claim_row(conn, project["id"], kind, claim_id)
+                self._require_claim_version(claim, version)
+                if claim["effective_status"] != "active":
+                    raise ServiceError(
+                        409,
+                        "invalid_transition",
+                        "only active work can be submitted for review",
+                        {
+                            "current_status": claim["effective_status"],
+                            "required_status": "active",
+                            "authorized_actors": ["assignee"],
+                        },
+                    )
+                if claim["assignee_id"] != actor["id"]:
+                    raise ServiceError(
+                        403,
+                        "forbidden",
+                        "only the assignee may submit work for review",
+                        {
+                            "current_status": claim["effective_status"],
+                            "requested_status": "under_review",
+                            "authorized_actors": ["assignee"],
+                        },
+                    )
+                self._session_membership(
+                    conn, actor["id"], project["id"], session_id
+                )
+                self._review_recipient(
+                    conn, project["id"], session_id, recipient_handle
+                )
+
+                review_round = claim["review_round"] + 1
+                title = self._sanitized_text(
+                    f"Review requested (review round {review_round}): "
+                    f"{claim['external_id']}",
+                    field="title",
+                    max_bytes=MAX_TITLE_BYTES,
+                )
+                flags = merge_risk_flags(title.risk_flags, body.risk_flags)
+                notification = self._create_item_in_transaction(
+                    conn,
+                    project_id=project["id"],
+                    session_id=session_id,
+                    actor_id=actor["id"],
+                    recipient_handle=recipient_handle,
+                    claim_id=claim_id,
+                    title=title.text,
+                    body=body.text,
+                    flags=flags,
+                    completion_policy="receipt",
+                )
+
+                now = self.db.now()
+                cursor = conn.execute(
+                    """
+                    UPDATE work_claims
+                    SET status = 'active', version = version + 1,
+                        review_round = review_round + 1, updated_at = ?
+                    WHERE id = ? AND project_id = ? AND kind = ? AND version = ?
+                      AND status = 'active'
+                    """,
+                    (now, claim_id, project["id"], kind, version),
+                )
+                if cursor.rowcount != 1:
+                    current = self._work_claim_row(
+                        conn, project["id"], kind, claim_id
+                    )
+                    raise ServiceError(
+                        409,
+                        "version_conflict",
+                        "work-claim version has changed",
+                        {
+                            "expected_version": version,
+                            "current_version": current["version"],
+                            "current_status": current["effective_status"],
+                        },
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO work_claim_review_requests(
+                        project_id, claim_id, submitted_by, submitted_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (project["id"], claim_id, actor["id"], now),
+                )
+                notification_meta = notification["trusted_metadata"]
+                self.db._audit(
+                    conn,
+                    actor["id"],
+                    "work_claim.submitted",
+                    claim_id,
+                    {
+                        "project_id": project["id"],
+                        "kind": kind,
+                        "from_status": "active",
+                        "to_status": "under_review",
+                        "review_round": review_round,
+                        "version": version + 1,
+                        "notification_item_id": notification_meta["item_id"],
+                        "notification_event_seq": notification_meta["event_seq"],
+                    },
+                )
+                updated = self._work_claim_row(
+                    conn, project["id"], kind, claim_id
+                )
+                return 200, {
+                    "trusted_metadata": {
+                        "action": "submitted",
+                        "review_round": review_round,
+                        "notification_item_id": notification_meta["item_id"],
+                        "notification_event_seq": notification_meta["event_seq"],
+                    },
+                    "claim": self._serialize_work_claim(updated, project_key),
+                    "notification": notification,
+                }
 
             result = self._idempotent(
                 conn, actor["id"], key, operation, canonical, mutate
@@ -2287,6 +2499,52 @@ class Service:
                     "authorized_actors": ["coordinator", "admin"],
                 },
             )
+
+    @staticmethod
+    def _review_recipient(
+        conn: sqlite3.Connection,
+        project_id: str,
+        session_id: str,
+        handle: str,
+    ) -> sqlite3.Row:
+        row = conn.execute(
+            """
+            SELECT
+                u.id,
+                u.handle,
+                CASE
+                    WHEN pm.role = 'admin' THEN 'admin'
+                    WHEN pc.user_id IS NOT NULL THEN 'coordinator'
+                    ELSE 'member'
+                END AS role
+            FROM project_members pm
+            JOIN users u ON u.id = pm.user_id
+            JOIN session_members sm
+              ON sm.project_id = pm.project_id AND sm.user_id = pm.user_id
+            LEFT JOIN project_coordinators pc
+              ON pc.project_id = pm.project_id AND pc.user_id = pm.user_id
+            WHERE pm.project_id = ? AND sm.session_id = ?
+              AND u.handle = ? AND u.active = 1
+            """,
+            (project_id, session_id, handle),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(
+                404,
+                "recipient_not_found",
+                "review recipient is not an active session participant",
+            )
+        if row["role"] not in COORDINATION_ROLES:
+            raise ServiceError(
+                403,
+                "review_recipient_required",
+                "review recipient must be a project coordinator or admin",
+                {
+                    "required_roles": ["coordinator", "admin"],
+                    "authorized_actors": ["coordinator", "admin"],
+                },
+            )
+        return row
 
     def _session_membership(
         self, conn: sqlite3.Connection, user_id: str, project_id: str, session_id: str

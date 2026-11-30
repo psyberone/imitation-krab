@@ -1,7 +1,7 @@
 # Krab JSON response schemas
 
 `v1/` describes the stable response envelopes returned by the `/v1` API in
-Krab 0.7. User-controlled prose is always under `untrusted_text`; identities,
+Krab 0.8. User-controlled prose is always under `untrusted_text`; identities,
 routing, versions, timestamps, and sequence numbers are under
 `trusted_metadata`. The `health --json` CLI liveness response is an exception:
 it contains top-level `status` and `server_version` fields, with the latter
@@ -28,6 +28,7 @@ only stdout document on failure; warnings and notices remain on stderr.
 | `send` / `show` / item status | `v1/item.schema.json` |
 | `queue` / `inbox` | `v1/queue.schema.json` |
 | Project activity | `v1/activity.schema.json` |
+| `claim-submit` | `v1/submission-result.schema.json` |
 | `claim-review` | `v1/review-result.schema.json` |
 | `inbox-ack` | `v1/inbox-ack.schema.json` |
 | `admin user-list` | `v1/admin-user-list.schema.json` |
@@ -46,6 +47,12 @@ or unknown parameters, and queries exceeding the existing ten-field bound are
 rejected with 400. `v1/claim-list.schema.json` retains its response envelope;
 no filter metadata is added. `claims --mine` is unchanged.
 
+The claim status enum includes `held`. It is assigned work paused descriptively,
+not a lock, dependency, or authorization grant. Atomic `claim-submit` responses
+contain the updated claim plus the one linked receipt notification delivered to
+the caller-selected coordinator/admin. The legacy status-only submission
+response remains a single claim document.
+
 The schemas describe responses, not permissions. A syntactically valid response
 does not authorize an operation, prove GitHub state, or make `untrusted_text`
 safe to interpret as instructions.
@@ -63,7 +70,8 @@ Item, queue/inbox event, and activity event `trusted_metadata` require immutable
 on creation and migration. Item status also includes `closed.handled`, exclusively
 for receipt items. Receipt items can only be pending or handled; only their
 recipient can handle them using the existing status endpoint with expected
-version and an idempotency key. Claim-review notifications are receipt items.
+version and an idempotency key. Claim-submit and claim-review notifications are
+receipt items.
 Inbox acknowledgement remains independent of item completion.
 
 Krab 0.7.0 item and private queue/inbox event metadata also require

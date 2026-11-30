@@ -18,6 +18,16 @@ from imitation_krab.service import Service
 
 
 class SchemaFileTests(unittest.TestCase):
+    def test_held_claim_status_is_published(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
+        resources = json.loads((root / "resources.schema.json").read_text())["$defs"]
+        self.assertEqual(
+            resources["claim"]["properties"]["trusted_metadata"]["properties"][
+                "status"
+            ]["enum"],
+            ["available", "claimed", "active", "held", "under_review", "done"],
+        )
+
     def test_item_policy_is_published_on_every_item_surface(self) -> None:
         root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
 
@@ -81,6 +91,7 @@ class SchemaFileTests(unittest.TestCase):
             "review-result.schema.json",
             "session-list.schema.json",
             "session.schema.json",
+            "submission-result.schema.json",
             "whoami.schema.json",
         }
         self.assertEqual({path.name for path in root.glob("*.json")}, expected)
@@ -285,14 +296,20 @@ class ResponseSchemaTests(unittest.TestCase):
             {"status": "active", "expected_version": 2},
             "schema-claim-active-0001",
         )
-        self.service.change_work_status(
+        submission = self.service.submit_work(
             self.bob,
             "project-one",
             "issue",
             claim_id,
-            {"status": "under_review", "expected_version": 3},
+            {
+                "to": "alice",
+                "session_id": session_id,
+                "expected_version": 3,
+                "body": "Ready for review.",
+            },
             "schema-claim-submit-0001",
-        )
+        ).payload
+        self.validate("submission-result.schema.json", submission)
         review = self.service.review_work(
             self.alice,
             "project-one",

@@ -67,7 +67,7 @@
             "project_key": {"type": "string"},
             "kind": {"enum": ["issue", "pull_request"]},
             "external_id": {"type": "string"},
-            "status": {"enum": ["available", "claimed", "active", "under_review", "done"]},
+            "status": {"enum": ["available", "claimed", "active", "held", "under_review", "done"]},
             "version": {"type": "integer", "minimum": 1},
             "review_round": {"type": "integer", "minimum": 0},
             "assignee": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/user"}]},

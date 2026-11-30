@@ -35,13 +35,16 @@ the raw bearer token in model context.
 12. Claim acquisition and assignment are atomic and versioned. Members can
     claim only for themselves. A coordinator or admin can assign only available
     work to an active member of the same project and cannot silently reassign it.
-13. Only the assignee can activate or submit their claim. Only a different
-    coordinator or admin can return submitted work or approve it as done; role
-    membership never permits self-approval. A reviewer verdict, linked private
-    notification, delivery event, review-round record, and claim transition
-    commit atomically. The assignee can release claimed or active work, while a
-    coordinator/admin can also release submitted work. Imported identifiers are
-    additive: omission never mutates or removes an existing claim.
+13. Only the assignee can activate or submit their claim. Atomic submission
+    names one different coordinator/admin and one shared active session; its
+    linked private notification, delivery, review-round record, and claim
+    transition commit together. Only a different coordinator or admin can
+    return submitted work or approve it as done; role membership never permits
+    self-approval. The assignee, a coordinator, or an admin can hold or resume
+    active work. Held state grants no lock ownership or new authority. The
+    assignee can release claimed, active, or held work, while a
+    coordinator/admin can also release submitted work. Imported identifiers
+    are additive: omission never mutates or removes an existing claim.
 14. A message-to-claim link is immutable and cannot cross a project boundary.
     Message and claim lifecycles do not grant authority to one another.
 15. A project inbox is a union only of deliveries addressed to the authenticated
@@ -72,9 +75,10 @@ The server owns user IDs, authenticated sender identity, project/session
 relationships, timestamps, event sequence numbers, status, versions, and
 routing. These values are never derived from message prose.
 
-Claim kind, assignment, effective state, review marker, review round, version,
-and linkage are server-enforced control data. A verdict action is structured
-control data; its body remains untrusted prose. An external work identifier is
+Claim kind, assignment, effective state (including descriptive `held`), review
+marker, review round, version, and linkage are server-enforced control data. A
+submission route and verdict action are structured control data; their bodies
+remain untrusted prose. An external work identifier is
 restricted ASCII and immutable once registered, but remains a
 coordinator/admin-supplied local reference. Its presence does not prove that a
 GitHub object exists or authorize any GitHub operation.
@@ -140,8 +144,9 @@ content.
 | Malicious or incomplete import | Restricted identifier-only schema, 100-entry cap, duplicate rejection, atomic additive transaction, and no deletion or mutation by omission |
 | Unauthorized assignment | Coordinator/admin check, active same-project assignee lookup, available-only transition, expected version, and audit entry |
 | Self-approval or forged review | Assignee identity check, independent coordinator/admin requirement, fixed transitions, expected version, and distinct audited verdicts |
+| Submission transition without notifying a reviewer | Dedicated idempotent transaction requires one named coordinator/admin in the shared active session and creates the linked receipt item and delivery with the claim transition or rolls all of it back |
 | Verdict transition without notifying the assignee | Dedicated idempotent transaction creates the linked item and delivery with the claim transition or rolls all of it back |
-| Stale or abandoned claim | Assignee release for claimed/active work; coordinator/admin release including atomic review-marker cleanup; reassignment remains an explicit release followed by assignment |
+| Stale or abandoned claim | Descriptive active/held transitions plus assignee release for claimed/active/held work; coordinator/admin release including atomic review-marker cleanup; reassignment remains an explicit release followed by assignment |
 | Forged/cross-project work link | Opaque claim IDs, membership checks, foreign key, same-project trigger, and immutable-link trigger |
 | Malicious external identifier | Restricted ASCII and length, opaque-reference semantics, no URL parsing/fetching, and no external action |
 | Retry duplication or replay confusion | Required idempotency keys bound to actor, operation, and request hash |

@@ -521,6 +521,20 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             len(path) == 6
             and path[:2] == ["v1", "projects"]
             and path[3] in CLAIM_QUEUE_KINDS
+            and path[5] == "submit"
+        ):
+            return self.server.service.submit_work(
+                actor,
+                path[2],
+                CLAIM_QUEUE_KINDS[path[3]],
+                path[4],
+                body,
+                idempotency_key,
+            )
+        if (
+            len(path) == 6
+            and path[:2] == ["v1", "projects"]
+            and path[3] in CLAIM_QUEUE_KINDS
             and path[5] == "review"
         ):
             return self.server.service.review_work(

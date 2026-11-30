@@ -20,7 +20,7 @@ from .io_utils import write_all
 from .sanitize import sanitize_text, validate_handle, validate_project_key
 
 TOKEN_RE = re.compile(r"^krab_(usr_[0-9a-f]{32})_([A-Za-z0-9_-]{43})$")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 SCHEMA = """
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS work_claims (
     external_id TEXT NOT NULL CHECK (length(external_id) BETWEEN 1 AND 256),
     assignee_id TEXT,
     status TEXT NOT NULL DEFAULT 'available' CHECK (status IN (
-        'available', 'claimed', 'active', 'done'
+        'available', 'claimed', 'active', 'held', 'done'
     )),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     review_round INTEGER NOT NULL DEFAULT 0 CHECK (review_round >= 0),
@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS work_claims (
     UNIQUE (project_id, id),
     CHECK (
         (status = 'available' AND assignee_id IS NULL)
-        OR (status IN ('claimed', 'active', 'done') AND assignee_id IS NOT NULL)
+        OR (status IN ('claimed', 'active', 'held', 'done') AND assignee_id IS NOT NULL)
     ),
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT,
     FOREIGN KEY (project_id, assignee_id)
@@ -638,7 +638,7 @@ class Database:
         version = rows[0]["version"]
         if version == SCHEMA_VERSION:
             return
-        if version not in {1, 2, 3, 4, 5, 6, 7}:
+        if version not in {1, 2, 3, 4, 5, 6, 7, 8}:
             raise DatabaseError("unsupported database schema version")
 
         conn.execute("PRAGMA foreign_keys = OFF")
@@ -648,7 +648,7 @@ class Database:
             if len(locked_rows) != 1:
                 raise DatabaseError("database schema metadata is invalid")
             locked_version = locked_rows[0]["version"]
-            if locked_version not in {1, 2, 3, 4, 5, 6, 7, SCHEMA_VERSION}:
+            if locked_version not in {1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION}:
                 raise DatabaseError("unsupported database schema version")
             if locked_version == 1:
                 for statement in MIGRATION_1_TO_2:
@@ -706,6 +706,10 @@ class Database:
             if locked_version == 7:
                 self._migrate_reply_binding(conn)
                 conn.execute("UPDATE schema_meta SET version = 8 WHERE version = 7")
+                locked_version = 8
+            if locked_version == 8:
+                self._migrate_held_claim_status(conn)
+                conn.execute("UPDATE schema_meta SET version = 9 WHERE version = 8")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise DatabaseError("database migration violates foreign-key integrity")
             conn.commit()
@@ -770,6 +774,60 @@ class Database:
             conn.execute(MIGRATION_7_TO_8[0])
         for statement in MIGRATION_7_TO_8[1:]:
             conn.execute(statement)
+
+    @staticmethod
+    def _migrate_held_claim_status(conn: sqlite3.Connection) -> None:
+        table = conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'work_claims'"
+        ).fetchone()
+        if table is None:
+            return
+        original = table["sql"]
+        replacement = original.replace(
+            "'available', 'claimed', 'active', 'done'",
+            "'available', 'claimed', 'active', 'held', 'done'",
+        ).replace(
+            "'claimed', 'active', 'done'",
+            "'claimed', 'active', 'held', 'done'",
+        )
+        rebuilt = re.sub(
+            r'CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`\[]?work_claims["`\]]?',
+            "CREATE TABLE work_claims_v9",
+            replacement,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        indexes = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND tbl_name = 'work_claims' AND sql IS NOT NULL"
+        ).fetchall()
+        triggers = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND sql IS NOT NULL AND lower(sql) LIKE '%work_claims%'"
+        ).fetchall()
+        for trigger in triggers:
+            quoted = '"' + trigger["name"].replace('"', '""') + '"'
+            conn.execute(f"DROP TRIGGER {quoted}")
+
+        conn.execute(rebuilt)
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(work_claims)")]
+        names = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
+        conn.execute(
+            f"INSERT INTO work_claims_v9 ({names}) "
+            f"SELECT {names} FROM work_claims"
+        )
+        conn.execute("DROP TABLE work_claims")
+        conn.execute(replacement)
+        conn.execute(
+            f"INSERT INTO work_claims ({names}) "
+            f"SELECT {names} FROM work_claims_v9"
+        )
+        conn.execute("DROP TABLE work_claims_v9")
+        for index in indexes:
+            conn.execute(index["sql"])
+        for trigger in triggers:
+            conn.execute(trigger["sql"])
 
     def backup(self, destination: Path | str) -> dict[str, Any]:
         """Create a consistent, private SQLite snapshot without overwriting."""
