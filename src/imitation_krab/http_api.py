@@ -413,6 +413,32 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
                 if acquired:
                     self.server.long_polls.release(actor["id"])
         if (
+            len(path) == 5
+            and path[:2] == ["v1", "projects"]
+            and path[3:] == ["inbox", "open"]
+        ):
+            self._require_query(
+                query,
+                {
+                    "after",
+                    "limit",
+                    "creator",
+                    "session",
+                    "status",
+                    "completion_policy",
+                },
+            )
+            return 200, self.server.service.get_open_inbox(
+                actor,
+                path[2],
+                after=self._query_int(query, "after", 0),
+                limit=self._query_int(query, "limit", 50),
+                creator=query.get("creator", [None])[0],
+                session_id=query.get("session", [None])[0],
+                status=query.get("status", [None])[0],
+                completion_policy=query.get("completion_policy", [None])[0],
+            )
+        if (
             len(path) == 4
             and path[:2] == ["v1", "projects"]
             and path[3] == "inbox"

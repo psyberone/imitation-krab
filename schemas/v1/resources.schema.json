@@ -28,6 +28,79 @@
         "closed.handled"
       ]
     },
+    "open_item_status": {
+      "enum": [
+        "open.pending",
+        "open.in_progress",
+        "open.under_review",
+        "open.needs_changes",
+        "open.approved"
+      ]
+    },
+    "route_capacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id", "creator", "open_items", "limit",
+        "remaining_capacity", "warning"
+      ],
+      "properties": {
+        "session_id": {"type": "string", "pattern": "^ses_[0-9a-f]{32}$"},
+        "creator": {"$ref": "#/$defs/user"},
+        "open_items": {"type": "integer", "minimum": 1, "maximum": 100},
+        "limit": {"const": 100},
+        "remaining_capacity": {"type": "integer", "minimum": 0, "maximum": 99},
+        "warning": {"type": "boolean"}
+      }
+    },
+    "capacity_warning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id", "creator", "open_items", "limit", "remaining_capacity"
+      ],
+      "properties": {
+        "session_id": {"type": "string", "pattern": "^ses_[0-9a-f]{32}$"},
+        "creator": {"$ref": "#/$defs/user"},
+        "open_items": {"type": "integer", "minimum": 80, "maximum": 100},
+        "limit": {"const": 100},
+        "remaining_capacity": {"type": "integer", "minimum": 0, "maximum": 20}
+      }
+    },
+    "open_inbox_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trusted_metadata", "untrusted_text"],
+      "properties": {
+        "trusted_metadata": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "creation_event_seq", "item_id", "project_key", "session_id",
+            "creator", "status", "completion_policy", "version", "created_at",
+            "updated_at"
+          ],
+          "properties": {
+            "creation_event_seq": {"type": "integer", "minimum": 1},
+            "item_id": {"type": "string", "pattern": "^itm_[0-9a-f]{32}$"},
+            "project_key": {"type": "string"},
+            "session_id": {"type": "string", "pattern": "^ses_[0-9a-f]{32}$"},
+            "creator": {"$ref": "#/$defs/user"},
+            "status": {"$ref": "#/$defs/open_item_status"},
+            "completion_policy": {"enum": ["workflow", "receipt"]},
+            "version": {"type": "integer", "minimum": 1},
+            "created_at": {"type": "string", "format": "date-time"},
+            "updated_at": {"type": "string", "format": "date-time"}
+          }
+        },
+        "untrusted_text": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["title"],
+          "properties": {"title": {"type": "string"}}
+        }
+      }
+    },
     "nullable_item_status": {
       "oneOf": [
         {"$ref": "#/$defs/item_status"},

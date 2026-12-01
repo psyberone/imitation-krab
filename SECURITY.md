@@ -66,6 +66,10 @@ the raw bearer token in model context.
 20. JSON-mode CLI failures preserve bounded structured errors but never include
     the client's bearer token or Authorization header. Warnings remain on
     stderr, separate from the single stdout error document.
+21. The current-open inbox projection selects only items addressed to the
+    authenticated user. It exposes trusted lifecycle/capacity metadata and the
+    untrusted title, never bodies, notes, histories, risk flags, or another
+    recipient's counts. Reads cannot acknowledge or transition an item.
 
 ## Trust boundaries
 
@@ -151,11 +155,12 @@ content.
 | Malicious external identifier | Restricted ASCII and length, opaque-reference semantics, no URL parsing/fetching, and no external action |
 | Retry duplication or replay confusion | Required idempotency keys bound to actor, operation, and request hash |
 | Cross-session inbox disclosure | Project membership plus authenticated-user delivery rows and session-membership joins; no project-wide broadcast rows |
+| Current-open inbox disclosure or unbounded aggregation | Recipient ID comes only from authentication; explicit title-only serializer; project scope hiding; creation-sequence keyset pagination; 100-item and 100-route response caps |
 | Newest-page queue disclosure | Identical delivery/session authorization and event serializer as forward queue reads; fixed page cap; no long-poll combination |
 | Project activity overexposure | Active project-membership check, explicit SQL column selection, dedicated allowlist serializer, title-only untrusted text, no delivery body/note/history/risk fields |
 | Private reply-topology disclosure or forgery | Participant-only item/queue/inbox surfaces, activity omission, same-project/session reverse-route validation, self foreign key, and immutable-link trigger |
 | Lost or forged read position | Explicit per-user/project monotonic acknowledgement bounded by the highest event delivered to that same user |
-| Queue or connection flooding | One-second incomplete-header deadline, request throttles, per-user long-poll concurrency, participant/session/event limits, message-size limits, per-route open-item cap, and database-size cap |
+| Queue or connection flooding | One-second incomplete-header deadline, request throttles, per-user long-poll concurrency, participant/session/event limits, message-size limits, per-route open-item cap, bounded 80/100 recipient warnings, and database-size cap |
 | Terminal/log injection | Dangerous controls rejected on ingress; console escapes again on output; structured logs omit bodies |
 | JSON ambiguity | Strict UTF-8, body cap, duplicate-key rejection, finite JSON numbers, unknown-field rejection |
 | Unicode identity spoofing | Handles, project keys, IDs, statuses, and idempotency keys use restricted ASCII |

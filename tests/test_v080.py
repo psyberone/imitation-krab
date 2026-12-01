@@ -554,8 +554,8 @@ class V080ServiceTests(unittest.TestCase):
 
 
 class V080MigrationTests(unittest.TestCase):
-    def test_schema_version_is_nine(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 9)
+    def test_current_schema_includes_the_v080_migration(self) -> None:
+        self.assertGreaterEqual(SCHEMA_VERSION, 9)
 
     def test_schema_eight_rebuild_preserves_claim_links_and_review_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

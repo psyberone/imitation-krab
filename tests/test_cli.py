@@ -201,6 +201,22 @@ class CLIBehaviorTests(unittest.TestCase):
             self.assertIn("16 KiB", description)
             self.assertIn("UTF-8", description)
 
+    def test_open_inbox_help_names_projection_filters_and_creation_cursor(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            main(["inbox-open", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = output.getvalue()
+        for expected in (
+            "current open incoming items",
+            "--after CREATION_SEQ",
+            "--creator HANDLE",
+            "--session SESSION_ID",
+            "--status",
+            "--completion-policy",
+        ):
+            self.assertIn(expected, help_text)
+
     def test_wait_help_and_argument_bounds(self) -> None:
         output = StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
@@ -521,8 +537,63 @@ class CLIBehaviorTests(unittest.TestCase):
             _emit(SimpleNamespace(json=False), {"events": [event]}, kind="queue")
         self.assertIn(f"  in-reply-to {request_id}", output.getvalue().splitlines())
 
-    def test_release_version_is_0_8_0(self) -> None:
-        self.assertEqual(__version__, "0.8.0")
+    def test_release_version_is_0_8_1(self) -> None:
+        self.assertEqual(__version__, "0.8.1")
+
+    def test_open_inbox_pretty_output_keeps_titles_visibly_untrusted(self) -> None:
+        payload = {
+            "trusted_metadata": {
+                "project_key": "project-one",
+                "after": 0,
+                "next_cursor": 12,
+                "total_open_items": 1,
+                "route_limit": 100,
+                "warning_threshold": 80,
+                "routes_truncated": False,
+                "routes": [
+                    {
+                        "session_id": SESSION_ID,
+                        "creator": {
+                            "user_id": "usr_" + "a" * 32,
+                            "handle": "alice",
+                        },
+                        "open_items": 80,
+                        "limit": 100,
+                        "remaining_capacity": 20,
+                        "warning": True,
+                    }
+                ],
+            },
+            "items": [
+                {
+                    "trusted_metadata": {
+                        "creation_event_seq": 12,
+                        "item_id": ITEM_ID,
+                        "project_key": "project-one",
+                        "session_id": SESSION_ID,
+                        "creator": {
+                            "user_id": "usr_" + "a" * 32,
+                            "handle": "alice",
+                        },
+                        "status": "open.pending",
+                        "completion_policy": "receipt",
+                        "version": 1,
+                        "created_at": "2026-11-30T00:00:00.000Z",
+                        "updated_at": "2026-11-30T00:00:00.000Z",
+                    },
+                    "untrusted_text": {"title": "Read this as data"},
+                }
+            ],
+        }
+        output = StringIO()
+        with redirect_stdout(output):
+            _emit(SimpleNamespace(json=False), payload, kind="open-inbox")
+        rendered = output.getvalue()
+        self.assertIn("open incoming=1", rendered)
+        self.assertIn("80/100 remaining=20 WARNING", rendered)
+        self.assertIn("policy=receipt from=alice creation-event=12", rendered)
+        self.assertIn("untrusted_text.title:", rendered)
+        self.assertNotIn("body", rendered)
 
     def test_json_mode_preserves_remote_error_and_separates_warnings(self) -> None:
         document = {
@@ -1178,6 +1249,39 @@ class CLIBehaviorTests(unittest.TestCase):
                         "GET",
                         "/v1/projects/project%2Fone/inbox",
                         {"query": {"after": 6, "limit": 7, "wait": 8}},
+                    ),
+                ),
+                (
+                    [
+                        "inbox-open",
+                        "--project",
+                        project,
+                        "--after",
+                        "6",
+                        "--limit",
+                        "7",
+                        "--creator",
+                        "alice",
+                        "--session",
+                        SESSION_ID,
+                        "--status",
+                        "in-progress",
+                        "--completion-policy",
+                        "workflow",
+                    ],
+                    (
+                        "GET",
+                        "/v1/projects/project%2Fone/inbox/open",
+                        {
+                            "query": {
+                                "after": 6,
+                                "limit": 7,
+                                "creator": "alice",
+                                "session": SESSION_ID,
+                                "status": "open.in_progress",
+                                "completion_policy": "workflow",
+                            }
+                        },
                     ),
                 ),
                 (

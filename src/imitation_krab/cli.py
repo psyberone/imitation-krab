@@ -47,6 +47,11 @@ STATUS_ALIASES = {
     "closed-rejected": "closed.rejected",
     "handled": "closed.handled",
 }
+OPEN_STATUS_ALIASES = {
+    name: status
+    for name, status in STATUS_ALIASES.items()
+    if status.startswith("open.")
+}
 
 CLAIM_KIND_PATHS = {"issue": "issues", "pr": "pull-requests"}
 CLAIM_STATUS_ALIASES = {
@@ -568,6 +573,27 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
     inbox_wait.add_argument("--watch", action="store_true")
     inbox_wait.add_argument("--wait", type=int, default=0)
 
+    inbox_open = sub.add_parser(
+        "inbox-open",
+        help="list current open incoming items and per-route capacity",
+        description="List current open incoming items and per-route capacity.",
+    )
+    inbox_open.add_argument("--project", required=True)
+    inbox_open.add_argument(
+        "--after",
+        metavar="CREATION_SEQ",
+        type=int,
+        default=0,
+        help="return items created after this creation-event sequence",
+    )
+    inbox_open.add_argument("--limit", type=int, default=50)
+    inbox_open.add_argument("--creator", metavar="HANDLE")
+    inbox_open.add_argument("--session", metavar="SESSION_ID")
+    inbox_open.add_argument("--status", choices=sorted(OPEN_STATUS_ALIASES))
+    inbox_open.add_argument(
+        "--completion-policy", choices=("workflow", "receipt")
+    )
+
     wait = sub.add_parser(
         "wait", help="block until one private project inbox event arrives"
     )
@@ -1088,6 +1114,25 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             first = False
             if not args.watch:
                 break
+    elif command == "inbox-open":
+        query: dict[str, Any] = {
+            "after": args.after,
+            "limit": args.limit,
+        }
+        if args.creator is not None:
+            query["creator"] = args.creator
+        if args.session is not None:
+            query["session"] = args.session
+        if args.status is not None:
+            query["status"] = OPEN_STATUS_ALIASES[args.status]
+        if args.completion_policy is not None:
+            query["completion_policy"] = args.completion_policy
+        result = client.request(
+            "GET",
+            f"/v1/projects/{_segment(args.project)}/inbox/open",
+            query=query,
+        )
+        _emit(args, result, kind="open-inbox")
     elif command == "wait":
         result = _wait_for_inbox(
             client,
@@ -1478,6 +1523,24 @@ def _emit(
         for event in payload.get("events", []):
             _print_event(event)
         return
+    if kind == "open-inbox":
+        metadata = payload["trusted_metadata"]
+        print(
+            f"[{metadata['project_key']}] open incoming="
+            f"{metadata['total_open_items']}"
+        )
+        for route in metadata.get("routes", []):
+            warning = " WARNING" if route.get("warning") else ""
+            print(
+                f"  route {route['session_id']} from={route['creator']['handle']} "
+                f"{route['open_items']}/{route['limit']} "
+                f"remaining={route['remaining_capacity']}{warning}"
+            )
+        if metadata.get("routes_truncated"):
+            print("  additional route summaries omitted")
+        for item in payload.get("items", []):
+            _print_open_inbox_item(item)
+        return
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
@@ -1498,6 +1561,17 @@ def _print_item(payload: dict[str, Any]) -> None:
     _print_untrusted(text.get("body", ""), field="body")
     for event in payload.get("history", []):
         _print_event(event)
+
+
+def _print_open_inbox_item(payload: dict[str, Any]) -> None:
+    meta = payload["trusted_metadata"]
+    print(
+        f"[{meta['project_key']}/{meta['session_id']}] {meta['item_id']} "
+        f"{meta['status']} v{meta['version']} "
+        f"policy={meta['completion_policy']} from={meta['creator']['handle']} "
+        f"creation-event={meta['creation_event_seq']}"
+    )
+    _print_untrusted(payload["untrusted_text"].get("title", ""), field="title")
 
 
 def _print_claim(payload: dict[str, Any]) -> None:

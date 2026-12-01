@@ -271,6 +271,73 @@ class HTTPAPITests(unittest.TestCase):
         self.assertEqual((status, health), (200, {"status": "ok"}))
         self.assertEqual(health_headers["x-krab-version"], __version__)
 
+    def test_http_open_inbox_projection_is_filtered_private_and_bodyless(self) -> None:
+        session_id = self.create_session()
+        status, created, _ = self.request(
+            "POST",
+            f"/v1/projects/project-one/sessions/{session_id}/items",
+            self.alice_token,
+            {
+                "to": "bob",
+                "title": "Untrusted title",
+                "body": "PRIVATE HTTP BODY",
+                "completion_policy": "receipt",
+            },
+            key="http-open-inbox-item-0001",
+        )
+        self.assertEqual(status, 201, created)
+        query = (
+            f"after=0&limit=1&creator=alice&session={session_id}"
+            "&status=open.pending&completion_policy=receipt"
+        )
+        status, result, _ = self.request(
+            "GET",
+            f"/v1/projects/project-one/inbox/open?{query}",
+            self.bob_token,
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["trusted_metadata"]["total_open_items"], 1)
+        self.assertEqual(result["trusted_metadata"]["route_limit"], 100)
+        self.assertEqual(result["trusted_metadata"]["warning_threshold"], 80)
+        self.assertEqual(len(result["items"]), 1)
+        item = result["items"][0]
+        self.assertEqual(
+            item["trusted_metadata"]["item_id"],
+            created["trusted_metadata"]["item_id"],
+        )
+        self.assertEqual(item["untrusted_text"], {"title": "Untrusted title"})
+        serialized = json.dumps(result, sort_keys=True)
+        self.assertNotIn("PRIVATE HTTP BODY", serialized)
+        self.assertNotIn('"body"', serialized)
+        self.assertNotIn("content_risk_flags", serialized)
+
+        status, own_empty, _ = self.request(
+            "GET", "/v1/projects/project-one/inbox/open", self.alice_token
+        )
+        self.assertEqual(status, 200, own_empty)
+        self.assertEqual(own_empty["trusted_metadata"]["total_open_items"], 0)
+        self.assertEqual(own_empty["items"], [])
+
+        for suffix in (
+            "unknown=x",
+            "creator=alice&creator=bob",
+            "status=closed.rejected",
+            "after=-1",
+            "limit=101",
+        ):
+            with self.subTest(query=suffix):
+                status, error, _ = self.request(
+                    "GET",
+                    f"/v1/projects/project-one/inbox/open?{suffix}",
+                    self.bob_token,
+                )
+                self.assertEqual(status, 400, error)
+        status, hidden, _ = self.request(
+            "GET", "/v1/projects/not-a-project/inbox/open", self.bob_token
+        )
+        self.assertEqual(status, 404, hidden)
+        self.assertEqual(hidden["error"]["code"], "scope_not_found")
+
     def test_valid_token_bypasses_shared_failed_authentication_bucket(self) -> None:
         for _ in range(30):
             self.assertTrue(

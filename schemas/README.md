@@ -27,6 +27,7 @@ only stdout document on failure; warnings and notices remain on stderr.
 | `claim-show` | `v1/claim-detail.schema.json` |
 | `send` / `show` / item status | `v1/item.schema.json` |
 | `queue` / `inbox` | `v1/queue.schema.json` |
+| `inbox-open` | `v1/open-inbox.schema.json` |
 | Project activity | `v1/activity.schema.json` |
 | `claim-submit` | `v1/submission-result.schema.json` |
 | `claim-review` | `v1/review-result.schema.json` |
@@ -73,6 +74,22 @@ recipient can handle them using the existing status endpoint with expected
 version and an idempotency key. Claim-submit and claim-review notifications are
 receipt items.
 Inbox acknowledgement remains independent of item completion.
+
+The current-open inbox response is a recipient-private projection, not an
+event ledger. Each open incoming item appears at most once and exposes only its
+item/session/creator metadata, current lifecycle fields, timestamps, and
+untrusted title. It never includes a body, note, history, risk flag, or another
+recipient's capacity. `after` and `next_cursor` are immutable item-creation
+event sequences, making forward pagination stable while earlier items close.
+Optional creator, session, open-status, and completion-policy filters affect
+only the `items` page; `total_open_items` and route summaries remain unfiltered
+capacity facts for the authenticated recipient.
+
+The open projection returns at most 100 item entries and 100 route summaries;
+`routes_truncated` reports omitted summaries. Ordinary project inbox responses
+optionally include at most 100 `capacity_warnings` when a route reaches 80 of
+100 open items, plus `capacity_warnings_truncated`. These warning fields are
+trusted read metadata and never create or transition a work item.
 
 Krab 0.7.0 item and private queue/inbox event metadata also require
 `in_reply_to_item_id`, either null or an `itm_` identifier. Item creation accepts

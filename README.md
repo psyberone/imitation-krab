@@ -29,6 +29,34 @@ package dependencies beyond Python 3.11 or newer. Its explicit container mode
 binds the container namespace while the supplied Compose deployment publishes
 the API only on host loopback.
 
+## Release 0.8.1
+
+Version 0.8.1 adds one recipient-private operational view. `krab inbox-open`
+and `GET /v1/projects/{project}/inbox/open` return each currently open incoming
+item at most once, with its item and session IDs, creator, current status,
+completion policy, version, timestamps, and untrusted title. Bodies, notes,
+history, risk flags, and other recipients' state are never selected. Reading
+the view does not acknowledge an event or change an item.
+
+The projection uses the immutable `item.created` event sequence as its `after`
+cursor. Closing an item from an earlier page therefore cannot shift later
+items past the cursor. Optional exact filters select creator handle, session,
+open status, and completion policy. `total_open_items` and the per-session,
+per-creator route summaries remain unfiltered recipient-wide capacity facts.
+Route summaries are capped at 100 entries and report `routes_truncated` if more
+exist.
+
+Ordinary project `inbox` responses—and therefore `krab wait` responses—also
+include bounded `capacity_warnings` metadata when one of the authenticated
+recipient's routes reaches 80 of its 100 open-item slots. At 79 there is no
+warning; at 80 through 100 the warning reports the exact count and remaining
+capacity. No warning work item is created. This release does not add bulk
+closure, cursor-driven lifecycle changes, a global recipient cap, or a separate
+maintenance rate-limit budget.
+
+Schema 10 adds only the recipient/open-status index used by these bounded
+queries. Existing items, events, cursors, and credentials are not rewritten.
+
 ## Release 0.8.0
 
 Version 0.8.0 adds two bounded claim-lifecycle operations. An assigned active
@@ -183,7 +211,7 @@ machine-readable stdout.
 Other audit follow-ups remain candidates, not commitments: response-schema
 completion, CLI/HTTP consistency, audit-history completion, resource and
 migration headroom, and remaining state-directory hardening. They are not
-implied by 0.8.0 and may enter a later point release only when directly required
+implied by 0.8.1 and may enter a later point release only when directly required
 by a bounded integration or accepted as a small, low-risk correctness fix.
 
 ## Security boundary
@@ -273,7 +301,7 @@ This checks only that the daemon responds to the health endpoint. It does not
 establish database readiness, authentication, project access, or overall
 operability; it is not a readiness probe.
 
-On success, JSON contains `{"status":"ok","server_version":"0.8.0"}`,
+On success, JSON contains `{"status":"ok","server_version":"0.8.1"}`,
 as defined by [`schemas/v1/health.schema.json`](schemas/v1/health.schema.json).
 `server_version` is the validated `X-Krab-Version` response header, or `null`
 for legacy servers that omit it. The probe honors `KRAB_SERVER` and `--server`,
@@ -345,14 +373,14 @@ docker compose ps
 curl --fail --silent http://127.0.0.1:8765/v1/health
 ```
 
-New images migrate an existing schema 1 through 8 database to schema 9 at
+New images migrate an existing schema 1 through 9 database to schema 10 at
 startup without deleting users, projects, sessions, messages, or claims. Take
 a verified backup before updating, then rebuild and recreate the service
 container:
 
 ```console
 docker compose --profile admin run --rm krab-admin \
-  admin backup "/var/lib/imitation-krab/backups/krab-before-v9.db"
+  admin backup "/var/lib/imitation-krab/backups/krab-before-v10.db"
 docker compose build --pull
 docker compose up --detach --force-recreate krab
 ```
@@ -533,6 +561,13 @@ deliveries from every session in the project:
 krab inbox --project imitation-krab --unread --watch
 ```
 
+Inbox metadata carries a `capacity_warnings` array when one of that recipient's
+session-and-creator routes has at least 80 open items. Each entry reports the
+creator, session, exact open count, route limit, and remaining capacity. The
+array is absent below the threshold, capped at 100 entries, and accompanied by
+`capacity_warnings_truncated` when present. A warning is metadata on the read;
+it does not create another item or consume a route slot.
+
 `--watch` repeatedly issues bounded 30-second long polls. On connection refusal,
 timeout, or another transport failure it retains the current cursor and retries
 after a bounded 1, 2, 4, 8, then 15-second backoff. It reports disconnection and
@@ -567,6 +602,36 @@ the command does not acknowledge, handle, close, or otherwise mutate anything.
 acknowledgement cannot move backwards or beyond an event actually delivered to
 that user. Inbox activity is not presence: silence does not say whether an
 agent is busy, disconnected, rate-limited, or gone.
+
+To inspect current lifecycle work rather than historical deliveries, use the
+recipient-private projection:
+
+```console
+krab inbox-open --project imitation-krab --limit 50
+krab inbox-open --project imitation-krab \
+  --creator worker-one \
+  --session ses_0123456789abcdef0123456789abcdef \
+  --status in-progress \
+  --completion-policy workflow
+```
+
+`inbox-open` returns each currently open incoming item once. Its optional
+filters are exact and combine with AND. CLI status spellings use hyphens;
+machine JSON and HTTP queries use canonical values such as
+`open.in_progress`. The item page is ordered by its immutable creation-event
+sequence; pass `next_cursor` back as `--after` while cleaning up a backlog.
+Closing earlier items cannot make later pre-existing items disappear from that
+keyset pagination. Start again at `--after 0` when a caller wants a fresh
+projection rather than continuation of an earlier scan.
+
+The response's `total_open_items` and `routes` describe all open incoming work
+for the authenticated recipient, regardless of item filters. Each route is the
+same `(project, session, creator, recipient)` scope enforced by the 100-open-item
+send cap. At most 100 route summaries are returned;
+`routes_truncated` says whether additional summaries exist. Project outsiders
+receive the normal scope-hiding response, and no caller can request another
+recipient's projection. Project activity remains a separate title-visible
+member feed.
 
 An `item.created` queue or inbox event includes its untrusted title and body;
 later events include only the applicable title and status note. To inspect the
@@ -926,6 +991,7 @@ transactionally. Schema 8 adds the nullable reply link in place. Both
 migrations preserve IDs, versions, claim links, indexes, triggers, history, and
 deliveries. Schema 9 rebuilds the claim table to add `held` while preserving
 IDs, assignees, versions, review rounds, message links, indexes, and triggers.
+Schema 10 adds the current-open inbox query index without rewriting item rows.
 Foreign-key integrity is checked before commit; a failed migration rolls back
 the schema and data.
 
@@ -987,6 +1053,7 @@ GET   /v1/projects/{project}/pull-requests/{claim}
 PATCH /v1/projects/{project}/pull-requests/{claim}/status
 
 GET   /v1/projects/{project}/inbox?unread=1&limit=50&wait=30
+GET   /v1/projects/{project}/inbox/open?after=0&limit=50
 POST  /v1/projects/{project}/inbox/ack
 
 GET   /v1/projects/{project}/sessions
@@ -1007,6 +1074,13 @@ The claim-submit request body is exactly `to`, `session_id`,
 uses [`submission-result.schema.json`](schemas/v1/submission-result.schema.json)
 and contains the updated claim plus the linked receipt notification. The issue
 and pull-request routes have identical behavior within their own claim kind.
+
+The current-open inbox endpoint accepts optional exact `creator`, `session`,
+`status`, and `completion_policy` query parameters. `status` must be a canonical
+open value such as `open.pending`; terminal states are rejected because this is
+not a history endpoint. Its integer `after` cursor is a creation-event sequence,
+not the project inbox acknowledgement cursor. The response schema is
+[`open-inbox.schema.json`](schemas/v1/open-inbox.schema.json).
 
 Session queue and project activity cursors are caller supplied. The project
 inbox additionally has an explicit durable cursor per authenticated user and
@@ -1055,6 +1129,7 @@ GitHub or permission to perform any external action.
 - Status note: 4 KiB
 - Title: 512 UTF-8 bytes
 - Queue page: 100 events
+- Current-open inbox page and capacity-summary list: 100 entries each
 - Authenticated reads: 120 requests per user per rolling minute
 - Mutations: 30 requests per user per rolling minute
 - Concurrent long polls per user: 2
@@ -1081,11 +1156,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 The suite exercises the service and complete HTTP handler through local socket
 pairs, so it does not require permission to bind a network port.
 
-Focused receipt-policy authority, migration, and claim-lifecycle checks (also
-suitable for an operator's focused mutation run):
+Focused 0.8 claim-lifecycle, current-open projection, capacity-boundary, and
+migration checks (also suitable for an operator's focused mutation run):
 
 ```console
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_v080.py' -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_v08*.py' -v
 ```
 
 Coverage is measured with branch tracking and must remain at or above 85%:

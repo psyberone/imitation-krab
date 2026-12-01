@@ -21,6 +21,7 @@ from .config import (
     MAX_QUEUE_LIMIT,
     MAX_TITLE_BYTES,
     MAX_WORK_CLAIMS_PER_PROJECT,
+    OPEN_ITEM_WARNING_THRESHOLD,
     REMINDER_COOLDOWN_SECONDS,
 )
 from .db import Database
@@ -2175,7 +2176,10 @@ class Service:
         rows: list[sqlite3.Row] = []
         effective_after = after
         acked_through = 0
+        capacity_warnings: list[dict[str, Any]] = []
+        capacity_warnings_truncated = False
         while True:
+            ready = False
             conn = self.db.connect()
             try:
                 conn.execute("BEGIN")
@@ -2224,23 +2228,149 @@ class Service:
                         limit,
                     ),
                 ).fetchall()
+                ready = bool(rows) or time.monotonic() >= deadline
+                if ready:
+                    (
+                        capacity_warnings,
+                        capacity_warnings_truncated,
+                    ) = self._capacity_warnings(
+                        conn, project["id"], actor["id"]
+                    )
             finally:
                 conn.close()
-            if rows or time.monotonic() >= deadline:
+            if ready:
                 break
             time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
         self._revalidate_actor(actor)
 
+        metadata: dict[str, Any] = {
+            "project_key": project_key,
+            "after": effective_after,
+            "next_cursor": rows[-1]["seq"] if rows else effective_after,
+            "acked_through": acked_through,
+            "unread": unread,
+        }
+        if capacity_warnings:
+            metadata["capacity_warnings"] = capacity_warnings
+            metadata["capacity_warnings_truncated"] = capacity_warnings_truncated
+        return {
+            "trusted_metadata": metadata,
+            "events": [self._serialize_queue_event(row, project_key) for row in rows],
+        }
+
+    def get_open_inbox(
+        self,
+        actor: dict[str, Any],
+        project_key: str,
+        *,
+        after: int = 0,
+        limit: int = 50,
+        creator: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        completion_policy: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the caller's current open incoming items, once per item."""
+        project_key = self._valid_project_key(project_key)
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ServiceError(
+                400, "invalid_cursor", "after must be a non-negative integer"
+            )
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_QUEUE_LIMIT
+        ):
+            raise ServiceError(
+                400, "invalid_limit", f"limit must be between 1 and {MAX_QUEUE_LIMIT}"
+            )
+        if creator is not None:
+            creator = self._valid_handle(creator)
+        if session_id is not None:
+            session_id = self._valid_object_id(session_id, "ses")
+        if status is not None and (
+            not isinstance(status, str)
+            or status not in STATUSES
+            or not status.startswith("open.")
+        ):
+            raise ServiceError(
+                400, "invalid_status", "status must be an open item status"
+            )
+        if completion_policy is not None and completion_policy not in (
+            "workflow",
+            "receipt",
+        ):
+            raise ServiceError(
+                400,
+                "invalid_completion_policy",
+                "completion_policy must be workflow or receipt",
+            )
+
+        filters = [
+            "i.recipient_id = ?",
+            "i.project_id = ?",
+            "i.status LIKE 'open.%'",
+            "created.seq > ?",
+        ]
+        parameters: list[Any] = [actor["id"], None, after]
+        if creator is not None:
+            filters.append("creator.handle = ?")
+            parameters.append(creator)
+        if session_id is not None:
+            filters.append("i.session_id = ?")
+            parameters.append(session_id)
+        if status is not None:
+            filters.append("i.status = ?")
+            parameters.append(status)
+        if completion_policy is not None:
+            filters.append("i.completion_policy = ?")
+            parameters.append(completion_policy)
+        parameters.append(limit)
+        query = """
+            SELECT
+                created.seq AS creation_event_seq,
+                i.*,
+                creator.handle AS creator_handle
+            FROM items i INDEXED BY idx_items_open_inbox
+            JOIN events created INDEXED BY idx_events_item
+              ON created.item_id = i.id AND created.kind = 'item.created'
+            JOIN users creator ON creator.id = i.creator_id
+            WHERE {where}
+            ORDER BY created.seq
+            LIMIT ?
+        """.format(where=" AND ".join(filters))
+
+        conn = self.db.connect()
+        try:
+            conn.execute("BEGIN")
+            self._require_current_actor(conn, actor)
+            project = self._project_membership(conn, actor["id"], project_key)
+            parameters[1] = project["id"]
+            rows = conn.execute(query, tuple(parameters)).fetchall()
+            total_open_items = self._open_inbox_total(
+                conn, project["id"], actor["id"]
+            )
+            route_rows, routes_truncated = self._route_capacities(
+                conn, project["id"], actor["id"]
+            )
+        finally:
+            conn.close()
+
         return {
             "trusted_metadata": {
                 "project_key": project_key,
-                "after": effective_after,
-                "next_cursor": rows[-1]["seq"] if rows else effective_after,
-                "acked_through": acked_through,
-                "unread": unread,
+                "after": after,
+                "next_cursor": rows[-1]["creation_event_seq"] if rows else after,
+                "total_open_items": total_open_items,
+                "route_limit": MAX_OPEN_ITEMS_PER_ROUTE,
+                "warning_threshold": OPEN_ITEM_WARNING_THRESHOLD,
+                "routes": route_rows,
+                "routes_truncated": routes_truncated,
             },
-            "events": [self._serialize_queue_event(row, project_key) for row in rows],
+            "items": [
+                self._serialize_open_inbox_item(row, project_key) for row in rows
+            ],
         }
 
     def get_project_activity(
@@ -2682,14 +2812,13 @@ class Service:
                     "item_not_found",
                     "reply target not found for this route",
                 )
-        open_count = conn.execute(
-            """
-            SELECT COUNT(*) AS count FROM items
-            WHERE project_id = ? AND session_id = ?
-              AND creator_id = ? AND recipient_id = ? AND status LIKE 'open.%'
-            """,
-            (project_id, session_id, actor_id, recipient["id"]),
-        ).fetchone()["count"]
+        open_count = self._open_route_count(
+            conn,
+            project_id=project_id,
+            session_id=session_id,
+            creator_id=actor_id,
+            recipient_id=recipient["id"],
+        )
         if open_count >= MAX_OPEN_ITEMS_PER_ROUTE:
             raise ServiceError(
                 429, "queue_limit", "too many open items for this recipient",
@@ -2739,6 +2868,125 @@ class Service:
         response = self._serialize_item(row)
         response["trusted_metadata"]["event_seq"] = event_seq
         return response
+
+    @staticmethod
+    def _open_route_count(
+        conn: sqlite3.Connection,
+        *,
+        project_id: str,
+        session_id: str,
+        creator_id: str,
+        recipient_id: str,
+    ) -> int:
+        return conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM items INDEXED BY idx_items_open_inbox
+            WHERE recipient_id = ? AND project_id = ?
+              AND status LIKE 'open.%'
+              AND session_id = ? AND creator_id = ?
+            """,
+            (recipient_id, project_id, session_id, creator_id),
+        ).fetchone()["count"]
+
+    @staticmethod
+    def _open_inbox_total(
+        conn: sqlite3.Connection, project_id: str, recipient_id: str
+    ) -> int:
+        return conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM items INDEXED BY idx_items_open_inbox
+            WHERE recipient_id = ? AND project_id = ?
+              AND status LIKE 'open.%'
+            """,
+            (recipient_id, project_id),
+        ).fetchone()["count"]
+
+    @staticmethod
+    def _route_capacities(
+        conn: sqlite3.Connection, project_id: str, recipient_id: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        rows = conn.execute(
+            """
+            SELECT
+                i.session_id,
+                i.creator_id,
+                creator.handle AS creator_handle,
+                COUNT(*) AS open_items
+            FROM items i INDEXED BY idx_items_open_inbox
+            JOIN users creator ON creator.id = i.creator_id
+            WHERE i.recipient_id = ? AND i.project_id = ?
+              AND i.status LIKE 'open.%'
+            GROUP BY i.session_id, i.creator_id
+            ORDER BY i.session_id, i.creator_id
+            LIMIT ?
+            """,
+            (recipient_id, project_id, MAX_QUEUE_LIMIT + 1),
+        ).fetchall()
+        truncated = len(rows) > MAX_QUEUE_LIMIT
+        return (
+            [
+                Service._serialize_route_capacity(row, include_warning=True)
+                for row in rows[:MAX_QUEUE_LIMIT]
+            ],
+            truncated,
+        )
+
+    @staticmethod
+    def _capacity_warnings(
+        conn: sqlite3.Connection, project_id: str, recipient_id: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        rows = conn.execute(
+            """
+            SELECT
+                i.session_id,
+                i.creator_id,
+                creator.handle AS creator_handle,
+                COUNT(*) AS open_items
+            FROM items i INDEXED BY idx_items_open_inbox
+            JOIN users creator ON creator.id = i.creator_id
+            WHERE i.recipient_id = ? AND i.project_id = ?
+              AND i.status LIKE 'open.%'
+            GROUP BY i.session_id, i.creator_id
+            HAVING COUNT(*) >= ?
+            ORDER BY open_items DESC, i.session_id, i.creator_id
+            LIMIT ?
+            """,
+            (
+                recipient_id,
+                project_id,
+                OPEN_ITEM_WARNING_THRESHOLD,
+                MAX_QUEUE_LIMIT + 1,
+            ),
+        ).fetchall()
+        truncated = len(rows) > MAX_QUEUE_LIMIT
+        return (
+            [
+                Service._serialize_route_capacity(row, include_warning=False)
+                for row in rows[:MAX_QUEUE_LIMIT]
+            ],
+            truncated,
+        )
+
+    @staticmethod
+    def _serialize_route_capacity(
+        row: sqlite3.Row, *, include_warning: bool
+    ) -> dict[str, Any]:
+        open_items = row["open_items"]
+        result: dict[str, Any] = {
+            "session_id": row["session_id"],
+            "creator": {
+                "user_id": row["creator_id"],
+                "handle": row["creator_handle"],
+            },
+            "open_items": open_items,
+            "limit": MAX_OPEN_ITEMS_PER_ROUTE,
+            "remaining_capacity": max(0, MAX_OPEN_ITEMS_PER_ROUTE - open_items),
+        }
+        if include_warning:
+            result["warning"] = open_items >= OPEN_ITEM_WARNING_THRESHOLD
+        return result
 
     def _item_row(
         self,
@@ -3008,6 +3256,29 @@ class Service:
             },
             "untrusted_text": text,
             "content_risk_flags": [],
+        }
+
+    @staticmethod
+    def _serialize_open_inbox_item(
+        row: sqlite3.Row, project_key: str
+    ) -> dict[str, Any]:
+        return {
+            "trusted_metadata": {
+                "creation_event_seq": row["creation_event_seq"],
+                "item_id": row["id"],
+                "project_key": project_key,
+                "session_id": row["session_id"],
+                "creator": {
+                    "user_id": row["creator_id"],
+                    "handle": row["creator_handle"],
+                },
+                "status": row["status"],
+                "completion_policy": row["completion_policy"],
+                "version": row["version"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            },
+            "untrusted_text": {"title": row["title"]},
         }
 
     @staticmethod

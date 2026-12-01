@@ -20,7 +20,7 @@ from .io_utils import write_all
 from .sanitize import sanitize_text, validate_handle, validate_project_key
 
 TOKEN_RE = re.compile(r"^krab_(usr_[0-9a-f]{32})_([A-Za-z0-9_-]{43})$")
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 SCHEMA = """
@@ -232,6 +232,8 @@ CREATE INDEX IF NOT EXISTS idx_session_members_user
     ON session_members(user_id, project_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_items_recipient_status
     ON items(recipient_id, project_id, session_id, status);
+CREATE INDEX IF NOT EXISTS idx_items_open_inbox
+    ON items(recipient_id, project_id, status, session_id, creator_id, id);
 CREATE INDEX IF NOT EXISTS idx_items_creator
     ON items(creator_id, project_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_work_claims_queue
@@ -488,6 +490,14 @@ MIGRATION_7_TO_8 = (
 )
 
 
+MIGRATION_9_TO_10 = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_items_open_inbox
+        ON items(recipient_id, project_id, status, session_id, creator_id, id)
+    """,
+)
+
+
 class DatabaseError(RuntimeError):
     pass
 
@@ -638,7 +648,7 @@ class Database:
         version = rows[0]["version"]
         if version == SCHEMA_VERSION:
             return
-        if version not in {1, 2, 3, 4, 5, 6, 7, 8}:
+        if version not in {1, 2, 3, 4, 5, 6, 7, 8, 9}:
             raise DatabaseError("unsupported database schema version")
 
         conn.execute("PRAGMA foreign_keys = OFF")
@@ -648,7 +658,7 @@ class Database:
             if len(locked_rows) != 1:
                 raise DatabaseError("database schema metadata is invalid")
             locked_version = locked_rows[0]["version"]
-            if locked_version not in {1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION}:
+            if locked_version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, SCHEMA_VERSION}:
                 raise DatabaseError("unsupported database schema version")
             if locked_version == 1:
                 for statement in MIGRATION_1_TO_2:
@@ -710,6 +720,10 @@ class Database:
             if locked_version == 8:
                 self._migrate_held_claim_status(conn)
                 conn.execute("UPDATE schema_meta SET version = 9 WHERE version = 8")
+                locked_version = 9
+            if locked_version == 9:
+                self._migrate_open_inbox_index(conn)
+                conn.execute("UPDATE schema_meta SET version = 10 WHERE version = 9")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise DatabaseError("database migration violates foreign-key integrity")
             conn.commit()
@@ -828,6 +842,23 @@ class Database:
             conn.execute(index["sql"])
         for trigger in triggers:
             conn.execute(trigger["sql"])
+
+    @staticmethod
+    def _migrate_open_inbox_index(conn: sqlite3.Connection) -> None:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(items)")
+        }
+        required = {
+            "id",
+            "project_id",
+            "session_id",
+            "creator_id",
+            "recipient_id",
+            "status",
+        }
+        if required <= columns:
+            for statement in MIGRATION_9_TO_10:
+                conn.execute(statement)
 
     def backup(self, destination: Path | str) -> dict[str, Any]:
         """Create a consistent, private SQLite snapshot without overwriting."""

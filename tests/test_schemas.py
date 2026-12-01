@@ -85,6 +85,7 @@ class SchemaFileTests(unittest.TestCase):
             "inbox-ack.schema.json",
             "item.schema.json",
             "my-claims.schema.json",
+            "open-inbox.schema.json",
             "project-list.schema.json",
             "queue.schema.json",
             "resources.schema.json",
@@ -274,6 +275,10 @@ class ResponseSchemaTests(unittest.TestCase):
         self.validate(
             "queue.schema.json",
             self.service.get_project_inbox(self.bob, "project-one"),
+        )
+        self.validate(
+            "open-inbox.schema.json",
+            self.service.get_open_inbox(self.bob, "project-one"),
         )
         self.validate(
             "activity.schema.json",
