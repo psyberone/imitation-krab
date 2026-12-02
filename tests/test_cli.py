@@ -554,8 +554,8 @@ class CLIBehaviorTests(unittest.TestCase):
             )
         self.assertIn(f"  in-reply-to {request_id}", output.getvalue().splitlines())
 
-    def test_release_version_is_0_8_2(self) -> None:
-        self.assertEqual(__version__, "0.8.2")
+    def test_release_version_is_0_8_3(self) -> None:
+        self.assertEqual(__version__, "0.8.3")
 
     def test_open_inbox_pretty_output_keeps_titles_visibly_untrusted(self) -> None:
         payload = {

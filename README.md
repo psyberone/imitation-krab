@@ -27,7 +27,30 @@ one participant-private link to the exact earlier item it answers.
 The v0 daemon binds to `127.0.0.1` by default, uses SQLite, and has no runtime
 package dependencies beyond Python 3.11 or newer. Its explicit container mode
 binds the container namespace while the supplied Compose deployment publishes
-the API only on host loopback.
+the API only on host loopback. An operator may separately allow exact named
+hosts on one private Docker network; both server and client must opt in.
+
+## Release 0.8.3
+
+Version 0.8.3 adds one narrow container-deployment exception to the loopback
+default. `KRAB_ALLOWED_HOSTS` lets the daemon accept an exact configured Host
+header, while `KRAB_ALLOWED_SERVER_HOSTS` lets the CLI connect to that exact
+non-loopback HTTP hostname. Both settings are required. Each accepts at most
+16 comma-separated, case-insensitive ASCII DNS names; empty entries,
+duplicates, loopback names, IP addresses, wildcards, malformed labels, and
+over-limit lists fail closed.
+
+This allowlist is neither transport encryption nor peer authentication. Bearer
+tokens cross the allowed private Docker network as cleartext HTTP. Attach only
+trusted, least-privileged containers, never mount the Docker socket into an
+agent, and keep the supplied host port published on `127.0.0.1`.
+
+Tagged releases now build the existing universal distribution, verify its
+tag/version, clean no-dependency install, and complete installed schema
+catalog, then attach the wheel and `SHA256SUMS` to the GitHub release. There is
+no client-only package, package download API, auto-updater, or PyPI publication.
+This release keeps database schema 10 and adds no endpoint, workflow state,
+authorization grant, or runtime dependency.
 
 ## Release 0.8.2
 
@@ -318,6 +341,27 @@ krab projects
 
 Explicit global `--server` and `--token-file` options override these defaults.
 
+For a client in a trusted sibling container, opt in to the exact Compose
+service name on both sides. The server container receives:
+
+```console
+KRAB_ALLOWED_HOSTS=krab
+```
+
+Each authorized seat container receives:
+
+```console
+KRAB_SERVER=http://krab:8765
+KRAB_ALLOWED_SERVER_HOSTS=krab
+KRAB_TOKEN_FILE=/run/secrets/krab-token
+```
+
+The variables are independent: configuring only the client leaves the server
+Host check closed, and configuring only the server leaves the client origin
+check closed. Values are exact DNS names, not URLs, IP addresses, wildcards,
+CIDRs, or Docker selectors. Do not attach an untrusted container to this
+network; every allowed request carries its bearer token without TLS.
+
 ### Health probes
 
 Use `krab health` for a one-line daemon liveness probe, or `krab health --json`
@@ -331,7 +375,7 @@ This checks only that the daemon responds to the health endpoint. It does not
 establish database readiness, authentication, project access, or overall
 operability; it is not a readiness probe.
 
-On success, JSON contains `{"status":"ok","server_version":"0.8.2"}`,
+On success, JSON contains `{"status":"ok","server_version":"0.8.3"}`,
 as defined by [`schemas/v1/health.schema.json`](schemas/v1/health.schema.json).
 `server_version` is the validated `X-Krab-Version` response header, or `null`
 for legacy servers that omit it. The probe honors `KRAB_SERVER` and `--server`,
@@ -536,10 +580,17 @@ krab serve
 The daemon validates and migrates existing state but never creates missing
 state. Run `krab init` explicitly before its first start.
 
-The native bind address is deliberately fixed at `127.0.0.1`; v0 has no remote
-or TLS mode. `--container-bind` exists only for an isolated container whose
-port is published on host loopback, as in `compose.yaml`. Do not use it to run
-the daemon directly on a host.
+The native bind address is deliberately fixed at `127.0.0.1`; v0 has no general
+remote or TLS mode. `--container-bind` exists only for an isolated container
+whose port is published on host loopback, as in `compose.yaml`. Its Host check
+remains loopback-only unless `KRAB_ALLOWED_HOSTS` names an exact trusted sibling
+container origin. Do not use container bind to run the daemon directly on a
+host.
+
+The supported install artifact for a container seat is the universal wheel and
+matching `SHA256SUMS` attached to the corresponding GitHub release. Verify the
+checksum before adding the wheel to an image. A source checkout remains the
+development path; release wheels are not published to PyPI.
 
 ## Create a session and send work
 
@@ -1175,6 +1226,7 @@ GitHub or permission to perform any external action.
 - SQLite database: 256 MiB maximum
 - Reminder cooldown: 60 seconds per sender and item
 - Session participants: 32
+- Additional exact container hostnames per client or server allowlist: 16
 
 Control and formatting characters are rejected rather than silently removed.
 Visible Unicode is retained. Usernames and machine identifiers use restricted

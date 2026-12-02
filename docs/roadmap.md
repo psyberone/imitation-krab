@@ -16,9 +16,8 @@ not silently override a newer decision recorded here.
 
 | Lane | State | Purpose | Remaining release work |
 | --- | --- | --- | --- |
-| `v0.8.1` | Latest tagged release | Bounded current-open inbox projection and route-capacity warnings | None |
-| `0.8.2` | Corrective candidate; deployed locally | Five Gates correctness, recovery, packaging, and CI remediation; schema remains 10 | Open the GitHub PR, merge, tag `v0.8.2`, and synchronize GitLab |
-| `0.8.3` | Planned; implementation not started | Opt-in sibling-container access and an official wheel release asset | Complete the 0.8.2 release, implement [#21](https://github.com/psyberone/imitation-krab/issues/21) and [#22](https://github.com/psyberone/imitation-krab/issues/22), review, and release |
+| `v0.8.2` | Latest tagged GitHub release; deployed locally | Five Gates correctness, recovery, packaging, and CI remediation; schema remains 10 | Synchronize the landed commit and tag to GitLab |
+| `0.8.3` | Locally verified candidate | Opt-in sibling-container access and an official wheel release asset | Review, land, tag, publish the verified assets, and synchronize GitLab |
 
 The deployed server and system CLI currently run 0.8.2 at commit
 `a6871844bd982358e5b4ced75f393c7d5c75f438`. The GitHub branch is published and
@@ -45,15 +44,15 @@ The README describes the public behavior and `SECURITY.md` carries the active
 security invariants. This roadmap records why those boundaries should not be
 silently widened; it is not a second API specification.
 
-## Finish 0.8.2 before opening 0.8.3
+## 0.8.2 release record
 
 - [x] Complete the corrective implementation and review evidence.
 - [x] Pass the local suite, focused mutation checks, package smoke test, and
   container contract checks.
 - [x] Back up the live database, deploy 0.8.2, and verify an authenticated read.
 - [x] Publish branch `0.8.2` to GitHub and pass the required hosted checks.
-- [ ] Open and review the 0.8.2 GitHub pull request into `main`.
-- [ ] Merge the reviewed commit, tag `v0.8.2`, and publish the release notes.
+- [x] Open and review the 0.8.2 GitHub pull request into `main`.
+- [x] Merge the reviewed commit, tag `v0.8.2`, and publish the release notes.
 - [ ] Synchronize the landed commit and tag to GitLab.
 
 ## Accepted 0.8.3 scope
@@ -117,6 +116,27 @@ endpoint are not part of 0.8.3.
    rewrite live state.
 7. The tagged release exposes the verified wheel and checksum before operators
    are told to rebuild seat images from it.
+
+## 0.8.3 verification record
+
+- [x] Implement exact, independent `KRAB_ALLOWED_HOSTS` and
+  `KRAB_ALLOWED_SERVER_HOSTS` opt-ins without changing the loopback default.
+- [x] Add the tag-only GitHub release workflow for one wheel and
+  `SHA256SUMS`, with exact tag/version, clean-install, schema, and checksum
+  checks.
+- [x] Pass 211 tests with 90.3% branch-aware coverage on Python 3.11 and 3.14.
+- [x] Kill focused mutations covering the list bound, normalized duplicates,
+  client guard, server guard, Host-port validation, tag/version binding, and
+  schema byte comparison.
+- [x] Build and clean-install the 0.8.3 wheel without dependencies, report
+  version 0.8.3, compare all 22 installed schemas, and verify its checksum.
+- [x] Prove authenticated sibling-container access on a disposable Docker
+  network, rejection when only either side opts in, and unchanged loopback
+  access; remove all disposable Docker state afterward.
+- [ ] Complete independent review and land the candidate on `main`.
+- [ ] Tag `v0.8.3`, let the release workflow publish the wheel and checksum,
+  verify both assets, and deploy only after the operator's release window.
+- [ ] Synchronize the landed commit, branch, and tag to GitLab.
 
 ## Tracker reconciliation
 

@@ -196,9 +196,41 @@ class HTTPAPITests(unittest.TestCase):
         self.server.service = Service(self.db)
         self.server.limiter = SlidingWindowLimiter()
         self.server.long_polls = ConcurrentLimiter()
+        self.server.allowed_hosts = frozenset({"127.0.0.1", "localhost"})
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def test_host_header_requires_exact_server_opt_in(self) -> None:
+        status, result, _ = self.request(
+            "GET", "/v1/health", None, host="krab:8765"
+        )
+        self.assertEqual(status, 400, result)
+        self.assertEqual(result["error"]["code"], "invalid_headers")
+
+        self.server.allowed_hosts = self.server.allowed_hosts | {"krab"}
+        status, result, _ = self.request(
+            "GET", "/v1/health", None, host="KrAb:8765"
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result, {"status": "ok"})
+
+    def test_malformed_host_headers_stay_rejected_when_name_is_allowed(self) -> None:
+        self.server.allowed_hosts = self.server.allowed_hosts | {"krab"}
+        for host in (
+            "krab:bad",
+            "krab:0",
+            "krab:65536",
+            "user@krab",
+            "*.krab",
+            "krab/path",
+        ):
+            with self.subTest(host=host):
+                status, result, _ = self.request(
+                    "GET", "/v1/health", None, host=host
+                )
+                self.assertEqual(status, 400, result)
+                self.assertEqual(result["error"]["code"], "invalid_headers")
 
     def request(
         self,

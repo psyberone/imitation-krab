@@ -12,6 +12,12 @@ The CLI accepts `localhost` as a convenience spelling but connects to the
 numeric `127.0.0.1` endpoint. It never lets address-family preference redirect
 an authenticated request to an IPv6 listener that the daemon does not own.
 
+An operator may explicitly allow an exact service hostname on the daemon's
+private Docker network. The server and each client have independent, bounded
+allowlists; neither side accepts a non-loopback hostname by default. This does
+not create a general remote mode, authenticate a container, or encrypt its
+traffic.
+
 The strongest recommended deployment runs the daemon under a dedicated OS
 identity and gives each agent access only to its own credential and workspace.
 Agent models should invoke a narrow client operation; they should never receive
@@ -74,6 +80,10 @@ the raw bearer token in model context.
     authenticated user. It exposes trusted lifecycle/capacity metadata and the
     untrusted title, never bodies, notes, histories, risk flags, or another
     recipient's counts. Reads cannot acknowledge or transition an item.
+22. A non-loopback container hostname is usable only when its exact normalized
+    DNS name appears in both the server's `KRAB_ALLOWED_HOSTS` and that client's
+    `KRAB_ALLOWED_SERVER_HOSTS`. The lists are bounded, contain no IPs or
+    wildcards, and never change token, project, session, or item authorization.
 
 ## Trust boundaries
 
@@ -240,13 +250,22 @@ Docker's bridge can reach the service. It is not safe as a general host bind.
 The supplied Compose port mapping is part of the security boundary and must
 not be changed to an unqualified `8765:8765` mapping.
 
+When exact sibling hostnames are enabled, bearer tokens cross that Docker
+network as cleartext HTTP. Host allowlisting prevents accidental origin
+widening; it is not encryption, process identity, or protection from another
+container already attached to the network. Only trusted, least-privileged
+containers may join it, and agent containers must not receive the Docker
+socket or daemon access.
+
 One user token covers all projects to which that user belongs. Compromise of
 that token therefore crosses the user's project memberships; project/session
 checks limit other users' data, not that user's own blast radius.
 
 ## Known limits
 
-- There is no TLS or remote mode. Do not place a reverse proxy in front of v0.
+- There is no TLS or general remote mode. The exact private-container hostname
+  exception still carries bearer tokens over cleartext HTTP. Do not place a
+  reverse proxy in front of v0 or expose the container network to a LAN.
 - Krab does not perform semantic content screening. Authenticated participants
   can send security discussions, URLs, prompts, and command names unchanged;
   recipients apply any workflow-specific policy outside the mailbox.
@@ -313,6 +332,9 @@ reverse-route scope enforcement, activity omission, queue privacy,
 atomic claim ownership, coordinator/admin creation and assignment boundaries, additive
 import behavior, independent review and self-approval denial, exact scoped
 claim filters, release boundaries, and reminder throttling.
+Exact container-origin tests must preserve the loopback default, independent
+client/server opt-in, strict hostname bounds, Host-header rejection, and all
+existing credential/path restrictions.
 Credential revocation must also cover in-flight long polls and actors already
 authenticated before an API mutation; failed-authentication throttling must not
 reject a valid credential; disabled-user recovery must rotate rather than
