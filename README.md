@@ -144,9 +144,9 @@ private queue/inbox events, but never in the project-wide activity feed. This
 release migrates schema 7 to schema 8. Existing items receive a null binding
 without rewriting their content or history. Because the published response
 schemas are closed, strict consumers must accept the new required nullable
-field before upgrading the server. See the
-[0.7.0 roadmap](docs/krab-0.7.0-roadmap.md) for the exact contract and
-non-goals.
+field before upgrading the server. Its durable scope boundary is retained in
+the [living roadmap](docs/roadmap.md) and the active invariants in
+[SECURITY.md](SECURITY.md).
 
 Project issue and pull-request queues also gain an optional exact external-ID
 filter. It uses the stored case-sensitive identifier without normalization,
@@ -230,6 +230,11 @@ command or after the mutation subcommand. Every HTTP response carries an
 machine-readable stdout.
 
 ## Future inclusion candidates
+
+The living release plan is maintained in the
+[local roadmap](docs/roadmap.md). GitHub issues and milestones mirror accepted
+work when forge access is available; the roadmap keeps release decisions and
+explicit non-goals available when it is not.
 
 Other audit follow-ups remain candidates, not commitments: response-schema
 completion, CLI/HTTP consistency, audit-history completion, resource and
