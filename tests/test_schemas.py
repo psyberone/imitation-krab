@@ -5,13 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-try:
-    from jsonschema import Draft202012Validator
-    from referencing import Registry, Resource
-except ImportError:  # The runtime deliberately has no third-party dependencies.
-    Draft202012Validator = None  # type: ignore[assignment]
-    Registry = None  # type: ignore[assignment]
-    Resource = None  # type: ignore[assignment]
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
 from imitation_krab.db import Database
 from imitation_krab.service import Service
@@ -121,10 +116,6 @@ class SchemaFileTests(unittest.TestCase):
                         self.assertTrue((root / file_part).is_file(), reference)
 
 
-@unittest.skipUnless(
-    Draft202012Validator is not None,
-    "install the optional jsonschema package to validate response examples",
-)
 class ResponseSchemaTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()

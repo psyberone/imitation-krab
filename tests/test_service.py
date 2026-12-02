@@ -1754,6 +1754,34 @@ class ServiceTests(ServiceFixture):
 
         self.assertFalse(self.db.pepper_path.exists())
 
+    def test_missing_live_database_fails_closed_without_reinitializing(self) -> None:
+        self.db.path.unlink()
+
+        with self.assertRaisesRegex(DatabaseError, "database.*does not exist"):
+            self.db.authenticate(self.alice_token)
+
+        self.assertFalse(self.db.path.exists())
+
+        self.db.pepper_path.unlink()
+        with self.assertRaisesRegex(DatabaseError, "pepper.*missing"):
+            self.db.create_user("not-initialized")
+        self.assertFalse(self.db.path.exists())
+        self.assertFalse(self.db.pepper_path.exists())
+
+    def test_live_database_open_does_not_recreate_file_lost_during_validation(
+        self,
+    ) -> None:
+        class VanishingDatabase(Database):
+            def _reject_symlink(self, path: Path, *, allow_missing: bool) -> None:
+                Database._reject_symlink(path, allow_missing=allow_missing)
+                if path == self.path and not allow_missing:
+                    path.unlink()
+
+        vanishing = VanishingDatabase(self.db.path, self.db.pepper_path)
+        with self.assertRaises(sqlite3.OperationalError):
+            vanishing.connect()
+        self.assertFalse(self.db.path.exists())
+
     def test_inventory_and_backup_do_not_create_or_migrate_source_state(self) -> None:
         root = Path(self.temporary.name) / "read-only"
         missing = Database(root / "missing.db", root / "missing.pepper")
@@ -2335,15 +2363,23 @@ class DatabaseMigrationTests(unittest.TestCase):
                     );
                     CREATE TABLE items (
                         id TEXT PRIMARY KEY,
-                        project_id TEXT NOT NULL
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
                     );
                     INSERT INTO projects(id) VALUES ('prj_legacy');
-                    INSERT INTO items(id, project_id)
-                    VALUES ('itm_legacy', 'prj_legacy');
+                    INSERT INTO items(
+                        id, project_id, session_id, creator_id, recipient_id, status
+                    ) VALUES (
+                        'itm_legacy', 'prj_legacy', 'ses_legacy', 'usr_creator',
+                        'usr_recipient', 'open.pending'
+                    );
                     """)
                 conn.commit()
             database_path.chmod(0o600)
@@ -2421,6 +2457,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     """)
                 conn.commit()
@@ -2504,6 +2548,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     """)
                 conn.commit()

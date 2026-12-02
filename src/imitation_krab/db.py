@@ -11,6 +11,7 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -502,6 +503,14 @@ class DatabaseError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class TokenDeliveryReceipt:
+    """Undo or finalize a token file published inside a credential transaction."""
+
+    rollback: Callable[[], None]
+    finalize: Callable[[], None]
+
+
 class Database:
     def __init__(
         self, path: Path | str | None = None, pepper_path: Path | str | None = None
@@ -559,9 +568,21 @@ class Database:
             conn.close()
         os.chmod(self.path, 0o600)
 
+    def prepare_existing(self) -> None:
+        """Validate and migrate state without creating a database or pepper."""
+        if not self.path.exists():
+            raise DatabaseError(
+                f"database does not exist: {self.path}; run krab init explicitly"
+            )
+        self._read_pepper()
+        conn = self.connect()
+        conn.close()
+
     def connect(self, *, initialize: bool = True) -> sqlite3.Connection:
         if initialize and not self.path.exists():
-            self.initialize()
+            raise DatabaseError(
+                f"database does not exist: {self.path}; run krab init explicitly"
+            )
         self._reject_symlink(self.path, allow_missing=not initialize)
         if self.path.exists():
             info = self.path.stat()
@@ -573,7 +594,21 @@ class Database:
                 )
             if info.st_nlink != 1:
                 raise DatabaseError("database file must not be hard-linked")
-        conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        if initialize:
+            # mode=rw is the fail-closed half of the existence check above: if
+            # the file disappears between validation and open, SQLite must not
+            # replace it with an empty database.
+            target: Path | str = self.path.resolve().as_uri() + "?mode=rw"
+            use_uri = True
+        else:
+            target = self.path
+            use_uri = False
+        conn = sqlite3.connect(
+            target,
+            uri=use_uri,
+            timeout=5.0,
+            isolation_level=None,
+        )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
@@ -856,9 +891,39 @@ class Database:
             "recipient_id",
             "status",
         }
-        if required <= columns:
-            for statement in MIGRATION_9_TO_10:
-                conn.execute(statement)
+        if not required <= columns:
+            raise DatabaseError(
+                "database open-inbox index prerequisites are missing"
+            )
+        for statement in MIGRATION_9_TO_10:
+            conn.execute(statement)
+        created = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_items_open_inbox'"
+        ).fetchone()
+        if created is None:
+            raise DatabaseError("database open-inbox index migration did not complete")
+
+    @staticmethod
+    def _commit_with_token_delivery(
+        conn: sqlite3.Connection,
+        receipt: TokenDeliveryReceipt | None,
+    ) -> None:
+        try:
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            if receipt is not None:
+                try:
+                    receipt.rollback()
+                except Exception as rollback_error:
+                    raise DatabaseError(
+                        "credential commit failed and token file rollback failed"
+                    ) from rollback_error
+            raise
+        else:
+            if receipt is not None:
+                receipt.finalize()
 
     def backup(self, destination: Path | str) -> dict[str, Any]:
         """Create a consistent, private SQLite snapshot without overwriting."""
@@ -948,7 +1013,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         handle = validate_handle(handle)
         user_id = self.new_id("usr")
@@ -966,9 +1031,8 @@ class Database:
                 (user_id, handle, digest, now, now),
             )
             self._audit(conn, None, "user.created", user_id, {"handle": handle})
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
         except sqlite3.IntegrityError as exc:
             conn.rollback()
             raise DatabaseError("user handle already exists") from exc
@@ -983,7 +1047,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         handle = validate_handle(handle)
         conn = self.connect()
@@ -1014,9 +1078,8 @@ class Database:
                 row["id"],
                 {"token_version": row["token_version"] + 1},
             )
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
             return {"id": row["id"], "handle": handle, "active": True}, token
         except Exception:
             conn.rollback()
@@ -1028,7 +1091,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Rotate and reactivate a disabled identity in one transaction."""
         handle = validate_handle(handle)
@@ -1069,9 +1132,8 @@ class Database:
                 row["id"],
                 {"token_version": next_version},
             )
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
             return {"id": row["id"], "handle": handle, "active": True}, token
         except Exception:
             conn.rollback()
@@ -1364,7 +1426,10 @@ class Database:
         os.chmod(self.pepper_path, 0o600)
 
     def _read_pepper(self) -> bytes:
-        self._ensure_pepper(allow_create=not self.path.exists())
+        # State creation belongs exclusively to initialize(). An ordinary
+        # credential operation must not leave a new pepper behind when its
+        # database is missing.
+        self._ensure_pepper(allow_create=False)
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW

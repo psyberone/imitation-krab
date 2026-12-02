@@ -38,8 +38,13 @@ For an editable environment:
 
 ```console
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-deps -e .
+.venv/bin/python -m pip install -e '.[test]'
 ```
+
+The `test` extra is development-only. The installed daemon and CLI retain zero
+third-party runtime dependencies. Schema validation is part of the complete
+suite and must fail loudly rather than be skipped when its test dependencies
+are absent.
 
 Do not put development databases, pepper files, tokens, or exported backups in
 the repository.
@@ -53,8 +58,8 @@ a merged release.
 
 The current lanes are:
 
-- `0.6.6` is the stable 0.6 release branch.
-- `0.7.0` is the active development branch until its release is explicitly
+- `0.8.1` is the current stable release branch.
+- `0.8.2` is the active corrective branch until its release is explicitly
   approved.
 - `main` may contain integrated release work but carries no stability promise.
 

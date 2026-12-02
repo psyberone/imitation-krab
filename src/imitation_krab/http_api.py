@@ -232,6 +232,35 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             405, self._error("method_not_allowed", "method not allowed")
         )
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Keep framework-level rejections inside Krab's JSON contract."""
+        del message, explain
+        self.close_connection = True
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            status = HTTPStatus.METHOD_NOT_ALLOWED
+            error_code = "method_not_allowed"
+            error_message = "HTTP method is not supported"
+        elif code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+            status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            error_code = "request_too_large"
+            error_message = "request body is too large"
+        elif 400 <= code < 500:
+            status = int(code)
+            error_code = "invalid_request"
+            error_message = "request could not be accepted"
+        else:
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+            error_code = "internal_error"
+            error_message = "internal server error"
+        self._json_response(
+            int(status), self._error(error_code, error_message)
+        )
+
     def handle_expect_100(self) -> bool:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -925,7 +954,7 @@ def make_server(
     container_bind: bool = False,
 ) -> KrabHTTPServer:
     validate_bind_host(host, container_bind=container_bind)
-    database.initialize()
+    database.prepare_existing()
     return KrabHTTPServer((host, port), database)
 
 

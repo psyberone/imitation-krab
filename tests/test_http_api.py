@@ -15,7 +15,7 @@ from unittest import mock
 import imitation_krab.http_api as http_api
 from imitation_krab import __version__
 from imitation_krab.config import CONTAINER_HOST, DEFAULT_HOST
-from imitation_krab.db import Database
+from imitation_krab.db import Database, DatabaseError
 from imitation_krab.http_api import (
     ConcurrentLimiter,
     JsonRequestError,
@@ -40,6 +40,29 @@ class StrictJSONTests(unittest.TestCase):
             validate_bind_host(CONTAINER_HOST, container_bind=False)
         with self.assertRaisesRegex(ValueError, "only permits"):
             validate_bind_host("192.0.2.10", container_bind=True)
+
+    def test_server_start_requires_explicitly_initialized_complete_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = Database(root / "krab.db", root / "pepper.key")
+            with (
+                mock.patch.object(http_api, "KrabHTTPServer") as server_factory,
+                self.assertRaisesRegex(DatabaseError, "database.*does not exist"),
+            ):
+                http_api.make_server(database, port=0)
+            server_factory.assert_not_called()
+            self.assertFalse(database.path.exists())
+            self.assertFalse(database.pepper_path.exists())
+
+            database.initialize()
+            database.pepper_path.unlink()
+            with (
+                mock.patch.object(http_api, "KrabHTTPServer") as server_factory,
+                self.assertRaisesRegex(DatabaseError, "pepper.*missing"),
+            ):
+                http_api.make_server(database, port=0)
+            server_factory.assert_not_called()
+            self.assertFalse(database.pepper_path.exists())
 
     def test_duplicate_keys_are_rejected_at_every_depth(self) -> None:
         with self.assertRaises(JsonRequestError):
@@ -270,6 +293,28 @@ class HTTPAPITests(unittest.TestCase):
         status, health, health_headers = self.request("GET", "/v1/health", None)
         self.assertEqual((status, health), (200, {"status": "ok"}))
         self.assertEqual(health_headers["x-krab-version"], __version__)
+
+    def test_unsupported_methods_and_expect_rejections_use_json_contract(self) -> None:
+        status, data, headers = self.request(
+            "PUT", "/v1/projects", self.alice_token
+        )
+        self.assertEqual(status, 405)
+        self.assertEqual(data["error"]["code"], "method_not_allowed")
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["x-krab-version"], __version__)
+
+        status, data, headers = self.request(
+            "POST",
+            "/v1/projects/project-one/sessions",
+            self.alice_token,
+            extra_headers={
+                "Expect": "100-continue",
+                "Content-Length": "not-an-integer",
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "invalid_request")
+        self.assertEqual(headers["x-krab-version"], __version__)
 
     def test_http_open_inbox_projection_is_filtered_private_and_bodyless(self) -> None:
         session_id = self.create_session()

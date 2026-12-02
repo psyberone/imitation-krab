@@ -29,6 +29,29 @@ package dependencies beyond Python 3.11 or newer. Its explicit container mode
 binds the container namespace while the supplied Compose deployment publishes
 the API only on host loopback.
 
+## Release 0.8.2
+
+Version 0.8.2 is a corrective release with no new route, workflow state, or
+database schema version. The CLI now resolves an accepted `localhost` server
+origin to the daemon's numeric IPv4 loopback address instead of allowing an
+IPv6-first resolver to reach a different listener. Once initialized, a missing
+live database fails closed; only the explicit `krab init` operation creates
+one. The schema 9 to 10 migration verifies its table prerequisites and index
+creation before advancing the schema version.
+
+Credential-file delivery now retains an inode-checked rollback receipt until
+the corresponding SQLite identity transaction commits. A late commit failure
+therefore restores the previous token file or removes a newly delivered one.
+Framework-level HTTP rejections use the same bounded JSON and version-header
+contract as application responses, and inbox/queue output rejects a
+malformed successful server envelope before writing it to stdout.
+
+The published claim-import schema now covers both a real import and its
+read-only dry-run result. The complete schema suite is a required development
+dependency rather than an optional skip. Pinned CI jobs run the branch-aware
+suite (including the 85% floor), build both distributions, and install and
+smoke-test the wheel on the oldest and newest supported Python minors.
+
 ## Release 0.8.1
 
 Version 0.8.1 adds one recipient-private operational view. `krab inbox-open`
@@ -211,7 +234,7 @@ machine-readable stdout.
 Other audit follow-ups remain candidates, not commitments: response-schema
 completion, CLI/HTTP consistency, audit-history completion, resource and
 migration headroom, and remaining state-directory hardening. They are not
-implied by 0.8.1 and may enter a later point release only when directly required
+implied by 0.8.2 and may enter a later point release only when directly required
 by a bounded integration or accepted as a small, low-risk correctness fix.
 
 ## Security boundary
@@ -270,9 +293,11 @@ For editable development from this directory:
 
 ```console
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-deps -e .
+.venv/bin/python -m pip install -e '.[test]'
 ```
 
+The `test` extra installs development-only coverage, schema-validation, and
+package-build tools. Krab itself retains no third-party runtime dependencies.
 Installing may obtain the standard `setuptools` build backend if it is absent.
 For a completely uninstalled/offline invocation, use
 `PYTHONPATH=src python3 -m imitation_krab` in place of `krab`.
@@ -301,7 +326,7 @@ This checks only that the daemon responds to the health endpoint. It does not
 establish database readiness, authentication, project access, or overall
 operability; it is not a readiness probe.
 
-On success, JSON contains `{"status":"ok","server_version":"0.8.1"}`,
+On success, JSON contains `{"status":"ok","server_version":"0.8.2"}`,
 as defined by [`schemas/v1/health.schema.json`](schemas/v1/health.schema.json).
 `server_version` is the validated `X-Krab-Version` response header, or `null`
 for legacy servers that omit it. The probe honors `KRAB_SERVER` and `--server`,
@@ -502,6 +527,9 @@ Start the daemon:
 ```console
 krab serve
 ```
+
+The daemon validates and migrates existing state but never creates missing
+state. Run `krab init` explicitly before its first start.
 
 The native bind address is deliberately fixed at `127.0.0.1`; v0 has no remote
 or TLS mode. `--container-bind` exists only for an isolated container whose

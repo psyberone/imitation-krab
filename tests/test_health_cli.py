@@ -67,7 +67,7 @@ class HealthCommandTests(unittest.TestCase):
                 self.assertEqual(json.loads(output), {
                     "status": "ok", "server_version": version,
                 })
-                self.assertEqual(connection.call_args.args, ("localhost", 9876))
+                self.assertEqual(connection.call_args.args, ("127.0.0.1", 9876))
                 request = connection.return_value.request.call_args
                 self.assertEqual(request.args, ("GET", "/v1/health"))
                 self.assertNotIn("Authorization", request.kwargs["headers"])

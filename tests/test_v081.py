@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 
 from imitation_krab.config import MAX_OPEN_ITEMS_PER_ROUTE
-from imitation_krab.db import SCHEMA_VERSION, Database
+from imitation_krab.db import SCHEMA_VERSION, Database, DatabaseError
 from imitation_krab.service import Service, ServiceError
 
 
@@ -179,6 +181,17 @@ class V081ServiceTests(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], event_count
             )
+
+        exclusive_page_two = self.service.get_open_inbox(
+            self.receiver, "project-one", after=first_seq, limit=1
+        )
+        self.assertEqual(
+            exclusive_page_two["items"][0]["trusted_metadata"]["item_id"],
+            second["trusted_metadata"]["item_id"],
+        )
+        self.assertGreater(
+            exclusive_page_two["trusted_metadata"]["next_cursor"], first_seq
+        )
 
         self.service.change_status(
             self.receiver,
@@ -420,6 +433,36 @@ class V081MigrationTests(unittest.TestCase):
                 self.assertIn("idx_items_open_inbox", plan)
                 self.assertIn("idx_events_item", plan)
                 self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
+    def test_schema_ten_rejects_missing_open_inbox_index_prerequisites(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "krab.db"
+            pepper = root / "pepper.key"
+            Database(path, pepper).initialize()
+            path.unlink()
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE schema_meta(version INTEGER NOT NULL)")
+                conn.execute("INSERT INTO schema_meta VALUES (9)")
+                conn.execute("CREATE TABLE items(id TEXT PRIMARY KEY)")
+                conn.commit()
+            os.chmod(path, 0o600)
+
+            with self.assertRaisesRegex(
+                DatabaseError, "open-inbox index prerequisites"
+            ):
+                Database(path, pepper).initialize()
+
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(
+                    conn.execute("SELECT version FROM schema_meta").fetchone()[0], 9
+                )
+                self.assertIsNone(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                        "AND name = 'idx_items_open_inbox'"
+                    ).fetchone()
+                )
 
 
 if __name__ == "__main__":

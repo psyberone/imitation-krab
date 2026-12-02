@@ -36,6 +36,11 @@ only stdout document on failure; warnings and notices remain on stderr.
 | `admin project-list` | `v1/admin-project-list.schema.json` |
 | `admin project-members` | `v1/admin-project-members.schema.json` |
 
+`v1/claim-import.schema.json` publishes both successful response variants: a
+committed import contains `created`, while `claim-import --dry-run` contains
+`would_create` and attests `dry_run: true`. Both variants retain closed,
+distinct metadata shapes.
+
 The issue and pull-request list endpoints accept optional single-valued query
 parameters `status`, `assignee`, and `external_id`, combined with AND. The CLI
 exposes the latter as `issues --external-id EXACT` / `prs --external-id EXACT`.

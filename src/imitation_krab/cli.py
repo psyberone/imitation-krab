@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -32,7 +33,7 @@ from .config import (
     default_server_url,
     default_token_file,
 )
-from .db import TOKEN_RE, Database, DatabaseError
+from .db import TOKEN_RE, Database, DatabaseError, TokenDeliveryReceipt
 from .http_api import serve
 from .io_utils import write_all
 from .sanitize import ValidationError, terminal_lines, validate_external_id
@@ -160,7 +161,9 @@ def _server_address(base_url: str) -> tuple[str, int]:
         port = parsed.port or DEFAULT_PORT
     except ValueError as exc:
         raise ClientError("server URL contains an invalid port") from exc
-    return parsed.hostname, port
+    host = DEFAULT_HOST if parsed.hostname == "localhost" else parsed.hostname
+    assert host is not None
+    return host, port
 
 
 def _health_request(base_url: str) -> dict[str, Any]:
@@ -819,16 +822,16 @@ def _run_admin(args: argparse.Namespace, database: Database) -> int:
     if command == "user-create":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=False
+            delivery = partial(
+                _write_token, args.write_token, replace=False, reversible=True
             )
         user, token = database.create_user(args.handle, token_delivery=delivery)
         _emit_token_result(args, user, token, args.write_token)
     elif command == "user-rotate":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=True
+            delivery = partial(
+                _write_token, args.write_token, replace=True, reversible=True
             )
         user, token = database.rotate_user_token(
             args.handle, token_delivery=delivery
@@ -837,8 +840,8 @@ def _run_admin(args: argparse.Namespace, database: Database) -> int:
     elif command == "user-recover":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=True
+            delivery = partial(
+                _write_token, args.write_token, replace=True, reversible=True
             )
         user, token = database.recover_user_token(
             args.handle, token_delivery=delivery
@@ -1109,7 +1112,7 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
                 if args.watch
                 else client.request("GET", path, query=query)
             )
-            _emit(args, result, kind="queue")
+            _emit(args, result, kind="inbox")
             cursor = result["trusted_metadata"]["next_cursor"]
             first = False
             if not args.watch:
@@ -1141,7 +1144,7 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             limit=args.limit,
             timeout=args.timeout,
         )
-        _emit(args, result, kind="queue")
+        _emit(args, result, kind="inbox")
     elif command == "inbox-ack":
         result = client.request(
             "POST",
@@ -1355,7 +1358,13 @@ def _read_token(path: Path) -> str:
     return token
 
 
-def _write_token(path: Path, token: str, *, replace: bool) -> None:
+def _write_token(
+    path: Path,
+    token: str,
+    *,
+    replace: bool,
+    reversible: bool = False,
+) -> TokenDeliveryReceipt | None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _ensure_private_token_parent(path.parent)
     if not replace:
@@ -1377,8 +1386,18 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
         else:
             os.close(fd)
         os.chmod(path, 0o600)
-        return
+        installed = path.lstat()
 
+        def rollback_created() -> None:
+            current = path.lstat()
+            if (current.st_dev, current.st_ino) != (installed.st_dev, installed.st_ino):
+                raise OSError("token file changed before credential rollback")
+            path.unlink()
+
+        receipt = TokenDeliveryReceipt(rollback_created, lambda: None)
+        return receipt if reversible else None
+
+    rollback_path: Path | None = None
     if path.exists() or path.is_symlink():
         info = path.lstat()
         if (
@@ -1387,9 +1406,12 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
             or info.st_nlink != 1
         ):
             raise ClientError("existing token path is not a regular file")
-    fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
-    temporary_path = Path(temporary)
+        rollback_path = path.with_name(f".token-rollback-{uuid.uuid4().hex}")
+        os.link(path, rollback_path, follow_symlinks=False)
+    temporary_path: Path | None = None
     try:
+        fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
+        temporary_path = Path(temporary)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb", closefd=True) as stream:
             stream.write(token.encode("ascii") + b"\n")
@@ -1398,11 +1420,37 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
         os.replace(temporary_path, path)
         os.chmod(path, 0o600)
     except Exception:
-        try:
-            temporary_path.unlink()
-        except FileNotFoundError:
-            pass
+        if temporary_path is not None:
+            with suppress(FileNotFoundError):
+                temporary_path.unlink()
+        if rollback_path is not None:
+            with suppress(FileNotFoundError):
+                rollback_path.unlink()
         raise
+    installed = path.lstat()
+
+    def rollback_replaced() -> None:
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) != (installed.st_dev, installed.st_ino):
+            raise OSError("token file changed before credential rollback")
+        if rollback_path is None:
+            path.unlink()
+        else:
+            os.replace(rollback_path, path)
+
+    def finalize_replaced() -> None:
+        if rollback_path is not None:
+            # The credential transaction has already committed. A stale,
+            # inaccessible rollback link is preferable to reporting that the
+            # committed rotation failed or attempting to undo database state.
+            with suppress(OSError):
+                rollback_path.unlink()
+
+    receipt = TokenDeliveryReceipt(rollback_replaced, finalize_replaced)
+    if reversible:
+        return receipt
+    receipt.finalize()
+    return None
 
 
 def _ensure_private_token_parent(path: Path) -> None:
@@ -1432,9 +1480,29 @@ def _emit_token_result(
     _emit(args, result)
 
 
+def _validate_response_for_output(payload: dict[str, Any], kind: str | None) -> None:
+    """Reject malformed remote envelopes before writing any success document."""
+    if kind not in {"queue", "inbox"}:
+        return
+    if not isinstance(payload.get("events"), list):
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+    if not isinstance(payload.get("trusted_metadata"), dict):
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+    cursor = payload["trusted_metadata"].get("next_cursor")
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+
+
 def _emit(
     args: argparse.Namespace, payload: dict[str, Any], kind: str | None = None
 ) -> None:
+    _validate_response_for_output(payload, kind)
     if args.json:
         print(
             json.dumps(
@@ -1519,7 +1587,7 @@ def _emit(
     if kind == "item":
         _print_item(payload)
         return
-    if kind == "queue":
+    if kind in {"queue", "inbox"}:
         for event in payload.get("events", []):
             _print_event(event)
         return

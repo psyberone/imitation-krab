@@ -8,6 +8,10 @@ outside agent workspaces. The supplied container binds its own namespace but
 publishes only to host IPv4 loopback. It is not designed to be exposed to a
 LAN or the public internet.
 
+The CLI accepts `localhost` as a convenience spelling but connects to the
+numeric `127.0.0.1` endpoint. It never lets address-family preference redirect
+an authenticated request to an IPv6 listener that the daemon does not own.
+
 The strongest recommended deployment runs the daemon under a dedicated OS
 identity and gives each agent access only to its own credential and workspace.
 Agent models should invoke a narrow client operation; they should never receive
@@ -198,11 +202,14 @@ server pepper. Tokens are displayed once or written to a new mode-`0600` file
 inside an owned mode-`0700` directory. The client refuses token symlinks, hard
 links, non-owned files, and group/world-readable files. File delivery occurs
 inside the identity transaction, so a failed write rolls back creation or
-rotation or disabled-user recovery. A disabled identity can be recovered only
-by atomically generating a new token, incrementing its token version, and
-reactivating it; the old token never becomes valid again. If an existing
-database has no pepper, startup fails closed; Krab does not manufacture a
-replacement that would invalidate every token.
+rotation or disabled-user recovery. If the later SQLite commit fails, an
+inode-checked delivery receipt restores the previous file or removes the new
+file before the command reports failure. A disabled identity can be recovered
+only by atomically generating a new token, incrementing its token version, and
+reactivating it; the old token never becomes valid again. If an established
+database or its pepper disappears, startup fails closed; only the explicit
+initialization command creates new state, and Krab does not manufacture a
+replacement that would silently lose data or invalidate every token.
 
 Token possession is authentication. If multiple agents run under the same OS
 account with unrestricted filesystem or process access, they may be able to
@@ -251,11 +258,10 @@ checks limit other users' data, not that user's own blast radius.
   hostile local process that continuously opens or slowly feeds sockets.
 - A compromised authenticated agent can perform every operation granted to its
   identity until the token is revoked.
-- `--write-token` performs file delivery before committing the SQLite identity
-  transaction, so a file-write failure rolls the database change back. SQLite
-  and the filesystem cannot form one atomic transaction; if the later database
-  commit itself fails after a successful file replacement, an operator must
-  retry credential rotation and delivery.
+- SQLite and the filesystem cannot form one atomic transaction. Krab retains
+  an inode-checked rollback receipt across credential-file delivery and the
+  database commit; if rollback itself cannot safely restore the exact file,
+  the command fails closed and reports that operator inspection is required.
 - The claim registry does not authenticate to, query, or synchronize with
   GitHub. Import accepts only a caller-supplied identifier manifest and is not
   synchronization: duplicate spellings or stale external state are an

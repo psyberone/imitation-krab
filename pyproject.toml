@@ -4,12 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imitation-krab"
-version = "0.8.1"
+version = "0.8.2"
 description = "A local, scoped work mailbox for cooperating software agents"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "imitation_krab contributors" }]
 dependencies = []
+
+[project.optional-dependencies]
+test = [
+    "build>=1.2.2,<2",
+    "coverage[toml]>=7.6,<8",
+    "jsonschema>=4.23,<5",
+    "referencing>=0.35,<1",
+]
 
 [project.scripts]
 krab = "imitation_krab.cli:main"
