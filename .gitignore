@@ -11,6 +11,7 @@ build/
 dist/
 .venv/
 .krab/
+compose.override.yaml
 # panopticon run artifacts (--setup #485)
 .claude/settings.local.json
 panopticon.yml.draft
