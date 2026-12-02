@@ -11,6 +11,7 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from .io_utils import write_all
 from .sanitize import sanitize_text, validate_handle, validate_project_key
 
 TOKEN_RE = re.compile(r"^krab_(usr_[0-9a-f]{32})_([A-Za-z0-9_-]{43})$")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 10
 
 
 SCHEMA = """
@@ -71,7 +72,7 @@ CREATE TABLE IF NOT EXISTS work_claims (
     external_id TEXT NOT NULL CHECK (length(external_id) BETWEEN 1 AND 256),
     assignee_id TEXT,
     status TEXT NOT NULL DEFAULT 'available' CHECK (status IN (
-        'available', 'claimed', 'active', 'done'
+        'available', 'claimed', 'active', 'held', 'done'
     )),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     review_round INTEGER NOT NULL DEFAULT 0 CHECK (review_round >= 0),
@@ -82,7 +83,7 @@ CREATE TABLE IF NOT EXISTS work_claims (
     UNIQUE (project_id, id),
     CHECK (
         (status = 'available' AND assignee_id IS NULL)
-        OR (status IN ('claimed', 'active', 'done') AND assignee_id IS NOT NULL)
+        OR (status IN ('claimed', 'active', 'held', 'done') AND assignee_id IS NOT NULL)
     ),
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT,
     FOREIGN KEY (project_id, assignee_id)
@@ -153,6 +154,7 @@ CREATE TABLE IF NOT EXISTS items (
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    in_reply_to_item_id TEXT,
     UNIQUE (project_id, session_id, id),
     CHECK (creator_id <> recipient_id),
     CHECK (
@@ -163,7 +165,8 @@ CREATE TABLE IF NOT EXISTS items (
         REFERENCES session_members(project_id, session_id, user_id) ON DELETE RESTRICT,
     FOREIGN KEY (project_id, session_id, recipient_id)
         REFERENCES session_members(project_id, session_id, user_id) ON DELETE RESTRICT,
-    FOREIGN KEY (work_claim_id) REFERENCES work_claims(id) ON DELETE RESTRICT
+    FOREIGN KEY (work_claim_id) REFERENCES work_claims(id) ON DELETE RESTRICT,
+    FOREIGN KEY (in_reply_to_item_id) REFERENCES items(id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -230,6 +233,8 @@ CREATE INDEX IF NOT EXISTS idx_session_members_user
     ON session_members(user_id, project_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_items_recipient_status
     ON items(recipient_id, project_id, session_id, status);
+CREATE INDEX IF NOT EXISTS idx_items_open_inbox
+    ON items(recipient_id, project_id, status, session_id, creator_id, id);
 CREATE INDEX IF NOT EXISTS idx_items_creator
     ON items(creator_id, project_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_work_claims_queue
@@ -263,6 +268,30 @@ FOR EACH ROW
 WHEN NEW.completion_policy IS NOT OLD.completion_policy
 BEGIN
     SELECT RAISE(ABORT, 'completion policy is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS items_reply_route_insert
+BEFORE INSERT ON items
+FOR EACH ROW
+WHEN NEW.in_reply_to_item_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM items parent
+    WHERE parent.id = NEW.in_reply_to_item_id
+      AND parent.project_id = NEW.project_id
+      AND parent.session_id = NEW.session_id
+      AND parent.creator_id = NEW.recipient_id
+      AND parent.recipient_id = NEW.creator_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'reply target is not available for this route');
+END;
+
+CREATE TRIGGER IF NOT EXISTS items_reply_link_immutable
+BEFORE UPDATE OF in_reply_to_item_id ON items
+FOR EACH ROW
+WHEN NEW.in_reply_to_item_id IS NOT OLD.in_reply_to_item_id
+BEGIN
+    SELECT RAISE(ABORT, 'reply link is immutable');
 END;
 
 CREATE TRIGGER IF NOT EXISTS items_work_claim_scope_project_update
@@ -428,8 +457,58 @@ MIGRATION_5_TO_6 = (
 )
 
 
+MIGRATION_7_TO_8 = (
+    """
+    ALTER TABLE items ADD COLUMN in_reply_to_item_id TEXT
+        REFERENCES items(id) ON DELETE RESTRICT
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS items_reply_route_insert
+    BEFORE INSERT ON items
+    FOR EACH ROW
+    WHEN NEW.in_reply_to_item_id IS NOT NULL
+     AND NOT EXISTS (
+        SELECT 1 FROM items parent
+        WHERE parent.id = NEW.in_reply_to_item_id
+          AND parent.project_id = NEW.project_id
+          AND parent.session_id = NEW.session_id
+          AND parent.creator_id = NEW.recipient_id
+          AND parent.recipient_id = NEW.creator_id
+     )
+    BEGIN
+        SELECT RAISE(ABORT, 'reply target is not available for this route');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS items_reply_link_immutable
+    BEFORE UPDATE OF in_reply_to_item_id ON items
+    FOR EACH ROW
+    WHEN NEW.in_reply_to_item_id IS NOT OLD.in_reply_to_item_id
+    BEGIN
+        SELECT RAISE(ABORT, 'reply link is immutable');
+    END
+    """,
+)
+
+
+MIGRATION_9_TO_10 = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_items_open_inbox
+        ON items(recipient_id, project_id, status, session_id, creator_id, id)
+    """,
+)
+
+
 class DatabaseError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class TokenDeliveryReceipt:
+    """Undo or finalize a token file published inside a credential transaction."""
+
+    rollback: Callable[[], None]
+    finalize: Callable[[], None]
 
 
 class Database:
@@ -489,9 +568,21 @@ class Database:
             conn.close()
         os.chmod(self.path, 0o600)
 
+    def prepare_existing(self) -> None:
+        """Validate and migrate state without creating a database or pepper."""
+        if not self.path.exists():
+            raise DatabaseError(
+                f"database does not exist: {self.path}; run krab init explicitly"
+            )
+        self._read_pepper()
+        conn = self.connect()
+        conn.close()
+
     def connect(self, *, initialize: bool = True) -> sqlite3.Connection:
         if initialize and not self.path.exists():
-            self.initialize()
+            raise DatabaseError(
+                f"database does not exist: {self.path}; run krab init explicitly"
+            )
         self._reject_symlink(self.path, allow_missing=not initialize)
         if self.path.exists():
             info = self.path.stat()
@@ -503,7 +594,21 @@ class Database:
                 )
             if info.st_nlink != 1:
                 raise DatabaseError("database file must not be hard-linked")
-        conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        if initialize:
+            # mode=rw is the fail-closed half of the existence check above: if
+            # the file disappears between validation and open, SQLite must not
+            # replace it with an empty database.
+            target: Path | str = self.path.resolve().as_uri() + "?mode=rw"
+            use_uri = True
+        else:
+            target = self.path
+            use_uri = False
+        conn = sqlite3.connect(
+            target,
+            uri=use_uri,
+            timeout=5.0,
+            isolation_level=None,
+        )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
@@ -578,7 +683,7 @@ class Database:
         version = rows[0]["version"]
         if version == SCHEMA_VERSION:
             return
-        if version not in {1, 2, 3, 4, 5, 6}:
+        if version not in {1, 2, 3, 4, 5, 6, 7, 8, 9}:
             raise DatabaseError("unsupported database schema version")
 
         conn.execute("PRAGMA foreign_keys = OFF")
@@ -588,7 +693,7 @@ class Database:
             if len(locked_rows) != 1:
                 raise DatabaseError("database schema metadata is invalid")
             locked_version = locked_rows[0]["version"]
-            if locked_version not in {1, 2, 3, 4, 5, 6, SCHEMA_VERSION}:
+            if locked_version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, SCHEMA_VERSION}:
                 raise DatabaseError("unsupported database schema version")
             if locked_version == 1:
                 for statement in MIGRATION_1_TO_2:
@@ -642,6 +747,18 @@ class Database:
             if locked_version == 6:
                 self._migrate_receipt_policy(conn)
                 conn.execute("UPDATE schema_meta SET version = 7 WHERE version = 6")
+                locked_version = 7
+            if locked_version == 7:
+                self._migrate_reply_binding(conn)
+                conn.execute("UPDATE schema_meta SET version = 8 WHERE version = 7")
+                locked_version = 8
+            if locked_version == 8:
+                self._migrate_held_claim_status(conn)
+                conn.execute("UPDATE schema_meta SET version = 9 WHERE version = 8")
+                locked_version = 9
+            if locked_version == 9:
+                self._migrate_open_inbox_index(conn)
+                conn.execute("UPDATE schema_meta SET version = 10 WHERE version = 9")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise DatabaseError("database migration violates foreign-key integrity")
             conn.commit()
@@ -696,6 +813,117 @@ class Database:
                 SELECT RAISE(ABORT, 'completion policy is immutable');
             END
             """)
+
+    @staticmethod
+    def _migrate_reply_binding(conn: sqlite3.Connection) -> None:
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(items)")]
+        if not columns:
+            return
+        if "in_reply_to_item_id" not in columns:
+            conn.execute(MIGRATION_7_TO_8[0])
+        for statement in MIGRATION_7_TO_8[1:]:
+            conn.execute(statement)
+
+    @staticmethod
+    def _migrate_held_claim_status(conn: sqlite3.Connection) -> None:
+        table = conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'work_claims'"
+        ).fetchone()
+        if table is None:
+            return
+        original = table["sql"]
+        replacement = original.replace(
+            "'available', 'claimed', 'active', 'done'",
+            "'available', 'claimed', 'active', 'held', 'done'",
+        ).replace(
+            "'claimed', 'active', 'done'",
+            "'claimed', 'active', 'held', 'done'",
+        )
+        rebuilt = re.sub(
+            r'CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`\[]?work_claims["`\]]?',
+            "CREATE TABLE work_claims_v9",
+            replacement,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        indexes = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND tbl_name = 'work_claims' AND sql IS NOT NULL"
+        ).fetchall()
+        triggers = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND sql IS NOT NULL AND lower(sql) LIKE '%work_claims%'"
+        ).fetchall()
+        for trigger in triggers:
+            quoted = '"' + trigger["name"].replace('"', '""') + '"'
+            conn.execute(f"DROP TRIGGER {quoted}")
+
+        conn.execute(rebuilt)
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(work_claims)")]
+        names = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
+        conn.execute(
+            f"INSERT INTO work_claims_v9 ({names}) "
+            f"SELECT {names} FROM work_claims"
+        )
+        conn.execute("DROP TABLE work_claims")
+        conn.execute(replacement)
+        conn.execute(
+            f"INSERT INTO work_claims ({names}) "
+            f"SELECT {names} FROM work_claims_v9"
+        )
+        conn.execute("DROP TABLE work_claims_v9")
+        for index in indexes:
+            conn.execute(index["sql"])
+        for trigger in triggers:
+            conn.execute(trigger["sql"])
+
+    @staticmethod
+    def _migrate_open_inbox_index(conn: sqlite3.Connection) -> None:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(items)")
+        }
+        required = {
+            "id",
+            "project_id",
+            "session_id",
+            "creator_id",
+            "recipient_id",
+            "status",
+        }
+        if not required <= columns:
+            raise DatabaseError(
+                "database open-inbox index prerequisites are missing"
+            )
+        for statement in MIGRATION_9_TO_10:
+            conn.execute(statement)
+        created = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_items_open_inbox'"
+        ).fetchone()
+        if created is None:
+            raise DatabaseError("database open-inbox index migration did not complete")
+
+    @staticmethod
+    def _commit_with_token_delivery(
+        conn: sqlite3.Connection,
+        receipt: TokenDeliveryReceipt | None,
+    ) -> None:
+        try:
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            if receipt is not None:
+                try:
+                    receipt.rollback()
+                except Exception as rollback_error:
+                    raise DatabaseError(
+                        "credential commit failed and token file rollback failed"
+                    ) from rollback_error
+            raise
+        else:
+            if receipt is not None:
+                receipt.finalize()
 
     def backup(self, destination: Path | str) -> dict[str, Any]:
         """Create a consistent, private SQLite snapshot without overwriting."""
@@ -785,7 +1013,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         handle = validate_handle(handle)
         user_id = self.new_id("usr")
@@ -803,9 +1031,8 @@ class Database:
                 (user_id, handle, digest, now, now),
             )
             self._audit(conn, None, "user.created", user_id, {"handle": handle})
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
         except sqlite3.IntegrityError as exc:
             conn.rollback()
             raise DatabaseError("user handle already exists") from exc
@@ -820,7 +1047,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         handle = validate_handle(handle)
         conn = self.connect()
@@ -851,9 +1078,8 @@ class Database:
                 row["id"],
                 {"token_version": row["token_version"] + 1},
             )
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
             return {"id": row["id"], "handle": handle, "active": True}, token
         except Exception:
             conn.rollback()
@@ -865,7 +1091,7 @@ class Database:
         self,
         handle: str,
         *,
-        token_delivery: Callable[[str], None] | None = None,
+        token_delivery: Callable[[str], TokenDeliveryReceipt | None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Rotate and reactivate a disabled identity in one transaction."""
         handle = validate_handle(handle)
@@ -906,9 +1132,8 @@ class Database:
                 row["id"],
                 {"token_version": next_version},
             )
-            if token_delivery is not None:
-                token_delivery(token)
-            conn.commit()
+            receipt = token_delivery(token) if token_delivery is not None else None
+            self._commit_with_token_delivery(conn, receipt)
             return {"id": row["id"], "handle": handle, "active": True}, token
         except Exception:
             conn.rollback()
@@ -1201,7 +1426,10 @@ class Database:
         os.chmod(self.pepper_path, 0o600)
 
     def _read_pepper(self) -> bytes:
-        self._ensure_pepper(allow_create=not self.path.exists())
+        # State creation belongs exclusively to initialize(). An ordinary
+        # credential operation must not leave a new pepper behind when its
+        # database is missing.
+        self._ensure_pepper(allow_create=False)
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW

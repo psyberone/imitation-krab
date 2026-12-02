@@ -232,6 +232,35 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             405, self._error("method_not_allowed", "method not allowed")
         )
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Keep framework-level rejections inside Krab's JSON contract."""
+        del message, explain
+        self.close_connection = True
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            status = HTTPStatus.METHOD_NOT_ALLOWED
+            error_code = "method_not_allowed"
+            error_message = "HTTP method is not supported"
+        elif code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+            status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            error_code = "request_too_large"
+            error_message = "request body is too large"
+        elif 400 <= code < 500:
+            status = int(code)
+            error_code = "invalid_request"
+            error_message = "request could not be accepted"
+        else:
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+            error_code = "internal_error"
+            error_message = "internal server error"
+        self._json_response(
+            int(status), self._error(error_code, error_message)
+        )
+
     def handle_expect_100(self) -> bool:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -360,13 +389,14 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             and path[:2] == ["v1", "projects"]
             and path[3] in CLAIM_QUEUE_KINDS
         ):
-            self._require_query(query, {"status", "assignee"})
+            self._require_query(query, {"status", "assignee", "external_id"})
             return 200, self.server.service.list_work_claims(
                 actor,
                 path[2],
                 CLAIM_QUEUE_KINDS[path[3]],
                 status=query.get("status", [None])[0],
                 assignee=query.get("assignee", [None])[0],
+                external_id=query.get("external_id", [None])[0],
             )
         if (
             len(path) == 5
@@ -411,6 +441,32 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             finally:
                 if acquired:
                     self.server.long_polls.release(actor["id"])
+        if (
+            len(path) == 5
+            and path[:2] == ["v1", "projects"]
+            and path[3:] == ["inbox", "open"]
+        ):
+            self._require_query(
+                query,
+                {
+                    "after",
+                    "limit",
+                    "creator",
+                    "session",
+                    "status",
+                    "completion_policy",
+                },
+            )
+            return 200, self.server.service.get_open_inbox(
+                actor,
+                path[2],
+                after=self._query_int(query, "after", 0),
+                limit=self._query_int(query, "limit", 50),
+                creator=query.get("creator", [None])[0],
+                session_id=query.get("session", [None])[0],
+                status=query.get("status", [None])[0],
+                completion_policy=query.get("completion_policy", [None])[0],
+            )
         if (
             len(path) == 4
             and path[:2] == ["v1", "projects"]
@@ -513,6 +569,20 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
                 actor,
                 path[2],
                 CLAIM_QUEUE_KINDS[path[3]],
+                body,
+                idempotency_key,
+            )
+        if (
+            len(path) == 6
+            and path[:2] == ["v1", "projects"]
+            and path[3] in CLAIM_QUEUE_KINDS
+            and path[5] == "submit"
+        ):
+            return self.server.service.submit_work(
+                actor,
+                path[2],
+                CLAIM_QUEUE_KINDS[path[3]],
+                path[4],
                 body,
                 idempotency_key,
             )
@@ -884,7 +954,7 @@ def make_server(
     container_bind: bool = False,
 ) -> KrabHTTPServer:
     validate_bind_host(host, container_bind=container_bind)
-    database.initialize()
+    database.prepare_existing()
     return KrabHTTPServer((host, port), database)
 
 

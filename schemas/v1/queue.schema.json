@@ -15,7 +15,13 @@
         "next_cursor": {"type": "integer", "minimum": 0},
         "latest": {"const": true},
         "acked_through": {"type": "integer", "minimum": 0},
-        "unread": {"type": "boolean"}
+        "unread": {"type": "boolean"},
+        "capacity_warnings": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {"$ref": "resources.schema.json#/$defs/capacity_warning"}
+        },
+        "capacity_warnings_truncated": {"type": "boolean"}
       },
       "additionalProperties": false,
       "oneOf": [

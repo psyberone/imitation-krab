@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
@@ -32,7 +33,7 @@ from .config import (
     default_server_url,
     default_token_file,
 )
-from .db import TOKEN_RE, Database, DatabaseError
+from .db import TOKEN_RE, Database, DatabaseError, TokenDeliveryReceipt
 from .http_api import serve
 from .io_utils import write_all
 from .sanitize import ValidationError, terminal_lines, validate_external_id
@@ -47,23 +48,93 @@ STATUS_ALIASES = {
     "closed-rejected": "closed.rejected",
     "handled": "closed.handled",
 }
+OPEN_STATUS_ALIASES = {
+    name: status
+    for name, status in STATUS_ALIASES.items()
+    if status.startswith("open.")
+}
 
 CLAIM_KIND_PATHS = {"issue": "issues", "pr": "pull-requests"}
 CLAIM_STATUS_ALIASES = {
     "available": "available",
     "claimed": "claimed",
     "active": "active",
+    "held": "held",
     "under-review": "under_review",
     "done": "done",
 }
 
 
 class ClientError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "client_validation_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+    def error_document(self) -> dict[str, Any]:
+        error: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.details is not None:
+            error["details"] = self.details
+        return {"error": error}
 
 
 class ServerUnavailable(ClientError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="transport_error")
+
+
+class InvalidServerResponse(ClientError):
+    def __init__(
+        self, message: str, *, http_status: int | None = None
+    ) -> None:
+        details = {"http_status": http_status} if http_status is not None else None
+        super().__init__(
+            message,
+            code="invalid_server_response",
+            details=details,
+        )
+
+
+class RemoteAPIError(ClientError):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None,
+    ) -> None:
+        super().__init__(message, code=code, details=details)
+        self.status = status
+
+    def __str__(self) -> str:
+        suffix = (
+            "; details="
+            + json.dumps(
+                self.details,
+                ensure_ascii=True,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            if self.details is not None
+            else ""
+        )
+        return f"{self.code}: {self.message}{suffix}"
+
+
+class CLIUsageError(ValueError):
     pass
+
+
+class JSONArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CLIUsageError(message)
 
 
 SERVER_VERSION_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z.+-]{0,63}\Z")
@@ -90,7 +161,9 @@ def _server_address(base_url: str) -> tuple[str, int]:
         port = parsed.port or DEFAULT_PORT
     except ValueError as exc:
         raise ClientError("server URL contains an invalid port") from exc
-    return parsed.hostname, port
+    host = DEFAULT_HOST if parsed.hostname == "localhost" else parsed.hostname
+    assert host is not None
+    return host, port
 
 
 def _health_request(base_url: str) -> dict[str, Any]:
@@ -103,7 +176,11 @@ def _health_request(base_url: str) -> dict[str, Any]:
         })
         response = connection.getresponse()
         if response.status != 200:
-            raise ClientError(f"health check failed: HTTP {response.status}")
+            raise ClientError(
+                f"health check failed: HTTP {response.status}",
+                code="http_error",
+                details={"http_status": response.status},
+            )
         raw = response.read(MAX_REQUEST_BYTES + 1)
         version = response.getheader("X-Krab-Version")
     except (OSError, TimeoutError, http.client.HTTPException) as exc:
@@ -111,17 +188,17 @@ def _health_request(base_url: str) -> dict[str, Any]:
     finally:
         connection.close()
     if len(raw) > MAX_REQUEST_BYTES:
-        raise ClientError("server returned an oversized health response")
+        raise InvalidServerResponse("server returned an oversized health response")
     try:
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ClientError("server returned invalid health JSON") from exc
+        raise InvalidServerResponse("server returned invalid health JSON") from exc
     if not isinstance(result, dict) or result.get("status") != "ok":
-        raise ClientError("server returned an unexpected health response")
+        raise InvalidServerResponse("server returned an unexpected health response")
     if version is not None and (
         not isinstance(version, str) or not SERVER_VERSION_RE.fullmatch(version)
     ):
-        raise ClientError("server returned an invalid Krab version")
+        raise InvalidServerResponse("server returned an invalid Krab version")
     return {"status": "ok", "server_version": version}
 
 
@@ -177,29 +254,57 @@ class APIClient:
         if status >= 400:
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-                message = parsed.get("error", {}).get("message", f"HTTP {status}")
-                code = parsed.get("error", {}).get("code", "http_error")
-                details = parsed.get("error", {}).get("details")
-            except (UnicodeError, json.JSONDecodeError, AttributeError):
-                code, message, details = "http_error", f"HTTP {status}", None
-            suffix = (
-                "; details="
-                + json.dumps(
-                    details, ensure_ascii=True, separators=(",", ":"), sort_keys=True
-                )
-                if isinstance(details, dict)
-                else ""
-            )
-            raise ClientError(f"{code}: {message}{suffix}") from None
+                error = parsed["error"]
+                code = error["code"]
+                message = error["message"]
+                details = error.get("details")
+                if (
+                    not isinstance(parsed, dict)
+                    or not isinstance(error, dict)
+                    or not isinstance(code, str)
+                    or not code
+                    or not isinstance(message, str)
+                    or not message
+                    or (details is not None and not isinstance(details, dict))
+                ):
+                    raise TypeError
+            except (
+                UnicodeError,
+                json.JSONDecodeError,
+                KeyError,
+                RecursionError,
+                TypeError,
+                AttributeError,
+            ):
+                raise InvalidServerResponse(
+                    "server returned an invalid error response",
+                    http_status=status,
+                ) from None
+            safe_code = _redact_error_value(code, self.token)
+            safe_message = _redact_error_value(message, self.token)
+            safe_details = _redact_error_value(details, self.token)
+            assert isinstance(safe_code, str)
+            assert isinstance(safe_message, str)
+            assert safe_details is None or isinstance(safe_details, dict)
+            raise RemoteAPIError(
+                status,
+                safe_code,
+                safe_message,
+                safe_details,
+            ) from None
         try:
             result = json.loads(raw.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             retry = (
                 f"; retry with --idempotency-key {request_key}" if request_key else ""
             )
-            raise ClientError(f"server returned invalid JSON{retry}") from exc
+            raise InvalidServerResponse(
+                f"server returned invalid JSON{retry}", http_status=status
+            ) from exc
         if not isinstance(result, dict):
-            raise ClientError("server returned an unexpected response")
+            raise InvalidServerResponse(
+                "server returned an unexpected response", http_status=status
+            )
         return result
 
     def _observe_server_version(self, value: object) -> None:
@@ -225,8 +330,24 @@ class APIClient:
         )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def _redact_error_value(value: Any, secret: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(f"Bearer {secret}", "Bearer [redacted]").replace(
+            secret, "[redacted]"
+        )
+    if isinstance(value, dict):
+        return {
+            _redact_error_value(key, secret): _redact_error_value(item, secret)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_error_value(item, secret) for item in value]
+    return value
+
+
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
+    parser_class = JSONArgumentParser if json_errors else argparse.ArgumentParser
+    parser = parser_class(
         prog="krab",
         description="Local, scoped work mailbox for cooperating software agents",
     )
@@ -252,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="initialize the private database and pepper")
 
-    health = sub.add_parser("health", help="check daemon health without credentials")
+    health = sub.add_parser("health", help="probe daemon liveness without credentials")
     health.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS,
         help="print machine-readable JSON",
@@ -357,12 +478,25 @@ def build_parser() -> argparse.ArgumentParser:
     claim_release.add_argument("--expected-version", type=int, required=True)
 
     claim_status = sub.add_parser(
-        "claim-status", help="activate or submit assigned work"
+        "claim-status", help="activate, hold, resume, or submit assigned work"
     )
     claim_status.add_argument("claim_id")
-    claim_status.add_argument("status", choices=["active", "under-review"])
+    claim_status.add_argument(
+        "status", choices=["active", "held", "under-review"]
+    )
     _add_claim_scope_args(claim_status)
     claim_status.add_argument("--expected-version", type=int, required=True)
+
+    claim_submit = sub.add_parser(
+        "claim-submit",
+        help="atomically submit work and notify one named coordinator or admin",
+    )
+    claim_submit.add_argument("claim_id")
+    _add_claim_scope_args(claim_submit)
+    claim_submit.add_argument("--session", required=True)
+    claim_submit.add_argument("--to", required=True)
+    claim_submit.add_argument("--expected-version", type=int, required=True)
+    _add_text_source(claim_submit, "body", required=True)
 
     claim_review = sub.add_parser(
         "claim-review",
@@ -409,6 +543,11 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--title", required=True)
     send.add_argument("--claim", help="immutably link an issue or pull-request claim")
     send.add_argument(
+        "--in-reply-to",
+        metavar="ITEM_ID",
+        help="immutably bind this item to an earlier reverse-route item",
+    )
+    send.add_argument(
         "--completion-policy", choices=("workflow", "receipt"), default="workflow"
     )
     _add_text_source(send, "body", required=True)
@@ -436,6 +575,27 @@ def build_parser() -> argparse.ArgumentParser:
     inbox_wait = inbox.add_mutually_exclusive_group()
     inbox_wait.add_argument("--watch", action="store_true")
     inbox_wait.add_argument("--wait", type=int, default=0)
+
+    inbox_open = sub.add_parser(
+        "inbox-open",
+        help="list current open incoming items and per-route capacity",
+        description="List current open incoming items and per-route capacity.",
+    )
+    inbox_open.add_argument("--project", required=True)
+    inbox_open.add_argument(
+        "--after",
+        metavar="CREATION_SEQ",
+        type=int,
+        default=0,
+        help="return items created after this creation-event sequence",
+    )
+    inbox_open.add_argument("--limit", type=int, default=50)
+    inbox_open.add_argument("--creator", metavar="HANDLE")
+    inbox_open.add_argument("--session", metavar="SESSION_ID")
+    inbox_open.add_argument("--status", choices=sorted(OPEN_STATUS_ALIASES))
+    inbox_open.add_argument(
+        "--completion-policy", choices=("workflow", "receipt")
+    )
 
     wait = sub.add_parser(
         "wait", help="block until one private project inbox event arrives"
@@ -488,6 +648,7 @@ def build_parser() -> argparse.ArgumentParser:
         claim_assign,
         claim_release,
         claim_status,
+        claim_submit,
         claim_review,
         session_create,
         session_close,
@@ -514,6 +675,10 @@ def _add_claim_list_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project", required=True)
     parser.add_argument("--status", choices=sorted(CLAIM_STATUS_ALIASES))
     parser.add_argument("--assignee")
+    parser.add_argument(
+        "--external-id", metavar="EXACT",
+        help="match the stored external ID exactly (case-sensitive; no URL parsing)",
+    )
 
 
 def _add_mutation_retry_arg(parser: argparse.ArgumentParser) -> None:
@@ -577,8 +742,14 @@ def _add_text_source(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    json_errors = "--json" in arguments
+    parser = build_parser(json_errors=json_errors)
+    try:
+        args = parser.parse_args(arguments)
+    except CLIUsageError as exc:
+        _emit_error_document("client_usage_error", str(exc))
+        return 2
     try:
         if args.command == "health":
             result = _health_request(args.server)
@@ -617,9 +788,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _run_client(args, client)
     except KeyboardInterrupt:
+        if args.json:
+            _emit_error_document("interrupted", "operation interrupted")
         return 130
-    except (ClientError, DatabaseError, OSError, ValueError, sqlite3.Error) as exc:
-        _safe_error(str(exc))
+    except ClientError as exc:
+        if args.json:
+            _emit_document(exc.error_document())
+        else:
+            _safe_error(str(exc))
+        return 1
+    except (DatabaseError, sqlite3.Error) as exc:
+        if args.json:
+            _emit_error_document("local_database_error", str(exc))
+        else:
+            _safe_error(str(exc))
+        return 1
+    except OSError as exc:
+        if args.json:
+            _emit_error_document("local_io_error", str(exc))
+        else:
+            _safe_error(str(exc))
+        return 1
+    except ValueError as exc:
+        if args.json:
+            _emit_error_document("client_validation_error", str(exc))
+        else:
+            _safe_error(str(exc))
         return 1
 
 
@@ -628,16 +822,16 @@ def _run_admin(args: argparse.Namespace, database: Database) -> int:
     if command == "user-create":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=False
+            delivery = partial(
+                _write_token, args.write_token, replace=False, reversible=True
             )
         user, token = database.create_user(args.handle, token_delivery=delivery)
         _emit_token_result(args, user, token, args.write_token)
     elif command == "user-rotate":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=True
+            delivery = partial(
+                _write_token, args.write_token, replace=True, reversible=True
             )
         user, token = database.rotate_user_token(
             args.handle, token_delivery=delivery
@@ -646,8 +840,8 @@ def _run_admin(args: argparse.Namespace, database: Database) -> int:
     elif command == "user-recover":
         delivery = None
         if args.write_token is not None:
-            delivery = lambda token: _write_token(
-                args.write_token, token, replace=True
+            delivery = partial(
+                _write_token, args.write_token, replace=True, reversible=True
             )
         user, token = database.recover_user_token(
             args.handle, token_delivery=delivery
@@ -725,6 +919,8 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             query["status"] = CLAIM_STATUS_ALIASES[args.status]
         if args.assignee is not None:
             query["assignee"] = args.assignee
+        if args.external_id is not None:
+            query["external_id"] = args.external_id
         result = client.request(
             "GET",
             f"/v1/projects/{_segment(args.project)}/{queue}",
@@ -799,6 +995,18 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             },
         )
         _emit(args, result, kind="claim")
+    elif command == "claim-submit":
+        result = client.request(
+            "POST",
+            _claim_path(args) + "/submit",
+            payload={
+                "to": args.to,
+                "expected_version": args.expected_version,
+                "session_id": args.session,
+                "body": _text_argument(args, "body"),
+            },
+        )
+        _emit(args, result, kind="submission")
     elif command == "claim-review":
         result = client.request(
             "POST",
@@ -842,6 +1050,8 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
         }
         if args.claim is not None:
             send_payload["claim_id"] = args.claim
+        if args.in_reply_to is not None:
+            send_payload["in_reply_to_item_id"] = args.in_reply_to
         if args.completion_policy != "workflow":
             send_payload["completion_policy"] = args.completion_policy
         result = client.request(
@@ -902,11 +1112,30 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
                 if args.watch
                 else client.request("GET", path, query=query)
             )
-            _emit(args, result, kind="queue")
+            _emit(args, result, kind="inbox")
             cursor = result["trusted_metadata"]["next_cursor"]
             first = False
             if not args.watch:
                 break
+    elif command == "inbox-open":
+        query: dict[str, Any] = {
+            "after": args.after,
+            "limit": args.limit,
+        }
+        if args.creator is not None:
+            query["creator"] = args.creator
+        if args.session is not None:
+            query["session"] = args.session
+        if args.status is not None:
+            query["status"] = OPEN_STATUS_ALIASES[args.status]
+        if args.completion_policy is not None:
+            query["completion_policy"] = args.completion_policy
+        result = client.request(
+            "GET",
+            f"/v1/projects/{_segment(args.project)}/inbox/open",
+            query=query,
+        )
+        _emit(args, result, kind="open-inbox")
     elif command == "wait":
         result = _wait_for_inbox(
             client,
@@ -915,7 +1144,7 @@ def _run_client(args: argparse.Namespace, client: APIClient) -> int:
             limit=args.limit,
             timeout=args.timeout,
         )
-        _emit(args, result, kind="queue")
+        _emit(args, result, kind="inbox")
     elif command == "inbox-ack":
         result = client.request(
             "POST",
@@ -1129,7 +1358,13 @@ def _read_token(path: Path) -> str:
     return token
 
 
-def _write_token(path: Path, token: str, *, replace: bool) -> None:
+def _write_token(
+    path: Path,
+    token: str,
+    *,
+    replace: bool,
+    reversible: bool = False,
+) -> TokenDeliveryReceipt | None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _ensure_private_token_parent(path.parent)
     if not replace:
@@ -1151,8 +1386,18 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
         else:
             os.close(fd)
         os.chmod(path, 0o600)
-        return
+        installed = path.lstat()
 
+        def rollback_created() -> None:
+            current = path.lstat()
+            if (current.st_dev, current.st_ino) != (installed.st_dev, installed.st_ino):
+                raise OSError("token file changed before credential rollback")
+            path.unlink()
+
+        receipt = TokenDeliveryReceipt(rollback_created, lambda: None)
+        return receipt if reversible else None
+
+    rollback_path: Path | None = None
     if path.exists() or path.is_symlink():
         info = path.lstat()
         if (
@@ -1161,9 +1406,12 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
             or info.st_nlink != 1
         ):
             raise ClientError("existing token path is not a regular file")
-    fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
-    temporary_path = Path(temporary)
+        rollback_path = path.with_name(f".token-rollback-{uuid.uuid4().hex}")
+        os.link(path, rollback_path, follow_symlinks=False)
+    temporary_path: Path | None = None
     try:
+        fd, temporary = tempfile.mkstemp(prefix=".token-", dir=path.parent)
+        temporary_path = Path(temporary)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb", closefd=True) as stream:
             stream.write(token.encode("ascii") + b"\n")
@@ -1172,11 +1420,37 @@ def _write_token(path: Path, token: str, *, replace: bool) -> None:
         os.replace(temporary_path, path)
         os.chmod(path, 0o600)
     except Exception:
-        try:
-            temporary_path.unlink()
-        except FileNotFoundError:
-            pass
+        if temporary_path is not None:
+            with suppress(FileNotFoundError):
+                temporary_path.unlink()
+        if rollback_path is not None:
+            with suppress(FileNotFoundError):
+                rollback_path.unlink()
         raise
+    installed = path.lstat()
+
+    def rollback_replaced() -> None:
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) != (installed.st_dev, installed.st_ino):
+            raise OSError("token file changed before credential rollback")
+        if rollback_path is None:
+            path.unlink()
+        else:
+            os.replace(rollback_path, path)
+
+    def finalize_replaced() -> None:
+        if rollback_path is not None:
+            # The credential transaction has already committed. A stale,
+            # inaccessible rollback link is preferable to reporting that the
+            # committed rotation failed or attempting to undo database state.
+            with suppress(OSError):
+                rollback_path.unlink()
+
+    receipt = TokenDeliveryReceipt(rollback_replaced, finalize_replaced)
+    if reversible:
+        return receipt
+    receipt.finalize()
+    return None
 
 
 def _ensure_private_token_parent(path: Path) -> None:
@@ -1206,9 +1480,29 @@ def _emit_token_result(
     _emit(args, result)
 
 
+def _validate_response_for_output(payload: dict[str, Any], kind: str | None) -> None:
+    """Reject malformed remote envelopes before writing any success document."""
+    if kind not in {"queue", "inbox"}:
+        return
+    if not isinstance(payload.get("events"), list):
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+    if not isinstance(payload.get("trusted_metadata"), dict):
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+    cursor = payload["trusted_metadata"].get("next_cursor")
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+        raise InvalidServerResponse(
+            f"server returned an unexpected {kind} response"
+        )
+
+
 def _emit(
     args: argparse.Namespace, payload: dict[str, Any], kind: str | None = None
 ) -> None:
+    _validate_response_for_output(payload, kind)
     if args.json:
         print(
             json.dumps(
@@ -1271,6 +1565,12 @@ def _emit(
         _print_claim(payload["claim"])
         _print_item(payload["notification"])
         return
+    if kind == "submission":
+        meta = payload["trusted_metadata"]
+        print(f"submission {meta['action']} round={meta['review_round']}")
+        _print_claim(payload["claim"])
+        _print_item(payload["notification"])
+        return
     if kind == "claim-detail":
         _print_claim(payload["claim"])
         for event in payload.get("review_history", []):
@@ -1287,9 +1587,27 @@ def _emit(
     if kind == "item":
         _print_item(payload)
         return
-    if kind == "queue":
+    if kind in {"queue", "inbox"}:
         for event in payload.get("events", []):
             _print_event(event)
+        return
+    if kind == "open-inbox":
+        metadata = payload["trusted_metadata"]
+        print(
+            f"[{metadata['project_key']}] open incoming="
+            f"{metadata['total_open_items']}"
+        )
+        for route in metadata.get("routes", []):
+            warning = " WARNING" if route.get("warning") else ""
+            print(
+                f"  route {route['session_id']} from={route['creator']['handle']} "
+                f"{route['open_items']}/{route['limit']} "
+                f"remaining={route['remaining_capacity']}{warning}"
+            )
+        if metadata.get("routes_truncated"):
+            print("  additional route summaries omitted")
+        for item in payload.get("items", []):
+            _print_open_inbox_item(item)
         return
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
@@ -1304,11 +1622,24 @@ def _print_item(payload: dict[str, Any]) -> None:
     if meta.get("work_claim") is not None:
         work = meta["work_claim"]
         print(f"  linked {work['kind']} {work['external_id']} ({work['claim_id']})")
+    if meta.get("in_reply_to_item_id") is not None:
+        print(f"  in-reply-to {meta['in_reply_to_item_id']}")
     text = payload.get("untrusted_text", {})
     _print_untrusted(text.get("title", ""), field="title")
     _print_untrusted(text.get("body", ""), field="body")
     for event in payload.get("history", []):
         _print_event(event)
+
+
+def _print_open_inbox_item(payload: dict[str, Any]) -> None:
+    meta = payload["trusted_metadata"]
+    print(
+        f"[{meta['project_key']}/{meta['session_id']}] {meta['item_id']} "
+        f"{meta['status']} v{meta['version']} "
+        f"policy={meta['completion_policy']} from={meta['creator']['handle']} "
+        f"creation-event={meta['creation_event_seq']}"
+    )
+    _print_untrusted(payload["untrusted_text"].get("title", ""), field="title")
 
 
 def _print_claim(payload: dict[str, Any]) -> None:
@@ -1336,6 +1667,8 @@ def _print_event(event: dict[str, Any]) -> None:
     if meta.get("work_claim") is not None:
         work = meta["work_claim"]
         print(f"  linked {work['kind']} {work['external_id']} ({work['claim_id']})")
+    if meta.get("in_reply_to_item_id") is not None:
+        print(f"  in-reply-to {meta['in_reply_to_item_id']}")
     for field in ("title", "body", "note"):
         value = event.get("untrusted_text", {}).get(field)
         if value:
@@ -1352,6 +1685,26 @@ def _safe_error(message: str) -> None:
     print("error:", file=sys.stderr)
     for line in terminal_lines(message):
         print(line, file=sys.stderr)
+
+
+def _emit_document(payload: dict[str, Any]) -> None:
+    print(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
+
+
+def _emit_error_document(
+    code: str, message: str, details: dict[str, Any] | None = None
+) -> None:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details is not None:
+        error["details"] = details
+    _emit_document({"error": error})
 
 
 def _safe_notice(label: str, message: str) -> None:

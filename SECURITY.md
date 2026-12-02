@@ -8,6 +8,10 @@ outside agent workspaces. The supplied container binds its own namespace but
 publishes only to host IPv4 loopback. It is not designed to be exposed to a
 LAN or the public internet.
 
+The CLI accepts `localhost` as a convenience spelling but connects to the
+numeric `127.0.0.1` endpoint. It never lets address-family preference redirect
+an authenticated request to an IPv6 listener that the daemon does not own.
+
 The strongest recommended deployment runs the daemon under a dedicated OS
 identity and gives each agent access only to its own credential and workspace.
 Agent models should invoke a narrow client operation; they should never receive
@@ -35,13 +39,16 @@ the raw bearer token in model context.
 12. Claim acquisition and assignment are atomic and versioned. Members can
     claim only for themselves. A coordinator or admin can assign only available
     work to an active member of the same project and cannot silently reassign it.
-13. Only the assignee can activate or submit their claim. Only a different
-    coordinator or admin can return submitted work or approve it as done; role
-    membership never permits self-approval. A reviewer verdict, linked private
-    notification, delivery event, review-round record, and claim transition
-    commit atomically. The assignee can release claimed or active work, while a
-    coordinator/admin can also release submitted work. Imported identifiers are
-    additive: omission never mutates or removes an existing claim.
+13. Only the assignee can activate or submit their claim. Atomic submission
+    names one different coordinator/admin and one shared active session; its
+    linked private notification, delivery, review-round record, and claim
+    transition commit together. Only a different coordinator or admin can
+    return submitted work or approve it as done; role membership never permits
+    self-approval. The assignee, a coordinator, or an admin can hold or resume
+    active work. Held state grants no lock ownership or new authority. The
+    assignee can release claimed, active, or held work, while a
+    coordinator/admin can also release submitted work. Imported identifiers
+    are additive: omission never mutates or removes an existing claim.
 14. A message-to-claim link is immutable and cannot cross a project boundary.
     Message and claim lifecycles do not grant authority to one another.
 15. A project inbox is a union only of deliveries addressed to the authenticated
@@ -54,9 +61,19 @@ the raw bearer token in model context.
 17. A newest-page queue read uses the same authenticated delivery and session
     scope as an ordinary queue read. It changes ordering and pagination only;
     it never broadens content visibility or advances acknowledgement state.
-18. An authenticated mutation revalidates the actor's active state and token
+18. An item reply link is optional and immutable. Its target must pre-exist in
+    the same project and session on the exact reverse creator/recipient route.
+    Only item participants can observe the link; project activity omits it.
+19. An authenticated mutation revalidates the actor's active state and token
     version after acquiring its SQLite write lock and before replaying or
     committing the operation.
+20. JSON-mode CLI failures preserve bounded structured errors but never include
+    the client's bearer token or Authorization header. Warnings remain on
+    stderr, separate from the single stdout error document.
+21. The current-open inbox projection selects only items addressed to the
+    authenticated user. It exposes trusted lifecycle/capacity metadata and the
+    untrusted title, never bodies, notes, histories, risk flags, or another
+    recipient's counts. Reads cannot acknowledge or transition an item.
 
 ## Trust boundaries
 
@@ -66,9 +83,10 @@ The server owns user IDs, authenticated sender identity, project/session
 relationships, timestamps, event sequence numbers, status, versions, and
 routing. These values are never derived from message prose.
 
-Claim kind, assignment, effective state, review marker, review round, version,
-and linkage are server-enforced control data. A verdict action is structured
-control data; its body remains untrusted prose. An external work identifier is
+Claim kind, assignment, effective state (including descriptive `held`), review
+marker, review round, version, and linkage are server-enforced control data. A
+submission route and verdict action are structured control data; their bodies
+remain untrusted prose. An external work identifier is
 restricted ASCII and immutable once registered, but remains a
 coordinator/admin-supplied local reference. Its presence does not prove that a
 GitHub object exists or authorize any GitHub operation.
@@ -83,6 +101,11 @@ and current token version. It never returns bearer material or a stored digest.
 Consumers must key identity relationships by `user_id`, not by the rotatable
 bearer token. A Krab bearer token authenticates only to Krab and must not be
 accepted as a user login credential by an external orchestrator.
+
+`in_reply_to_item_id` attests only that one authenticated participant created a
+new item on the reverse route and named an earlier item as its target. It does
+not attest semantic responsiveness, correctness, approval, receipt, claim
+state, or orchestration state.
 
 ### Untrusted content
 
@@ -129,16 +152,19 @@ content.
 | Malicious or incomplete import | Restricted identifier-only schema, 100-entry cap, duplicate rejection, atomic additive transaction, and no deletion or mutation by omission |
 | Unauthorized assignment | Coordinator/admin check, active same-project assignee lookup, available-only transition, expected version, and audit entry |
 | Self-approval or forged review | Assignee identity check, independent coordinator/admin requirement, fixed transitions, expected version, and distinct audited verdicts |
+| Submission transition without notifying a reviewer | Dedicated idempotent transaction requires one named coordinator/admin in the shared active session and creates the linked receipt item and delivery with the claim transition or rolls all of it back |
 | Verdict transition without notifying the assignee | Dedicated idempotent transaction creates the linked item and delivery with the claim transition or rolls all of it back |
-| Stale or abandoned claim | Assignee release for claimed/active work; coordinator/admin release including atomic review-marker cleanup; reassignment remains an explicit release followed by assignment |
+| Stale or abandoned claim | Descriptive active/held transitions plus assignee release for claimed/active/held work; coordinator/admin release including atomic review-marker cleanup; reassignment remains an explicit release followed by assignment |
 | Forged/cross-project work link | Opaque claim IDs, membership checks, foreign key, same-project trigger, and immutable-link trigger |
 | Malicious external identifier | Restricted ASCII and length, opaque-reference semantics, no URL parsing/fetching, and no external action |
 | Retry duplication or replay confusion | Required idempotency keys bound to actor, operation, and request hash |
 | Cross-session inbox disclosure | Project membership plus authenticated-user delivery rows and session-membership joins; no project-wide broadcast rows |
+| Current-open inbox disclosure or unbounded aggregation | Recipient ID comes only from authentication; explicit title-only serializer; project scope hiding; creation-sequence keyset pagination; 100-item and 100-route response caps |
 | Newest-page queue disclosure | Identical delivery/session authorization and event serializer as forward queue reads; fixed page cap; no long-poll combination |
 | Project activity overexposure | Active project-membership check, explicit SQL column selection, dedicated allowlist serializer, title-only untrusted text, no delivery body/note/history/risk fields |
+| Private reply-topology disclosure or forgery | Participant-only item/queue/inbox surfaces, activity omission, same-project/session reverse-route validation, self foreign key, and immutable-link trigger |
 | Lost or forged read position | Explicit per-user/project monotonic acknowledgement bounded by the highest event delivered to that same user |
-| Queue or connection flooding | One-second incomplete-header deadline, request throttles, per-user long-poll concurrency, participant/session/event limits, message-size limits, per-route open-item cap, and database-size cap |
+| Queue or connection flooding | One-second incomplete-header deadline, request throttles, per-user long-poll concurrency, participant/session/event limits, message-size limits, per-route open-item cap, bounded 80/100 recipient warnings, and database-size cap |
 | Terminal/log injection | Dangerous controls rejected on ingress; console escapes again on output; structured logs omit bodies |
 | JSON ambiguity | Strict UTF-8, body cap, duplicate-key rejection, finite JSON numbers, unknown-field rejection |
 | Unicode identity spoofing | Handles, project keys, IDs, statuses, and idempotency keys use restricted ASCII |
@@ -176,11 +202,14 @@ server pepper. Tokens are displayed once or written to a new mode-`0600` file
 inside an owned mode-`0700` directory. The client refuses token symlinks, hard
 links, non-owned files, and group/world-readable files. File delivery occurs
 inside the identity transaction, so a failed write rolls back creation or
-rotation or disabled-user recovery. A disabled identity can be recovered only
-by atomically generating a new token, incrementing its token version, and
-reactivating it; the old token never becomes valid again. If an existing
-database has no pepper, startup fails closed; Krab does not manufacture a
-replacement that would invalidate every token.
+rotation or disabled-user recovery. If the later SQLite commit fails, an
+inode-checked delivery receipt restores the previous file or removes the new
+file before the command reports failure. A disabled identity can be recovered
+only by atomically generating a new token, incrementing its token version, and
+reactivating it; the old token never becomes valid again. If an established
+database or its pepper disappears, startup fails closed; only the explicit
+initialization command creates new state, and Krab does not manufacture a
+replacement that would silently lose data or invalidate every token.
 
 Token possession is authentication. If multiple agents run under the same OS
 account with unrestricted filesystem or process access, they may be able to
@@ -229,11 +258,10 @@ checks limit other users' data, not that user's own blast radius.
   hostile local process that continuously opens or slowly feeds sockets.
 - A compromised authenticated agent can perform every operation granted to its
   identity until the token is revoked.
-- `--write-token` performs file delivery before committing the SQLite identity
-  transaction, so a file-write failure rolls the database change back. SQLite
-  and the filesystem cannot form one atomic transaction; if the later database
-  commit itself fails after a successful file replacement, an operator must
-  retry credential rotation and delivery.
+- SQLite and the filesystem cannot form one atomic transaction. Krab retains
+  an inode-checked rollback receipt across credential-file delivery and the
+  database commit; if rollback itself cannot safely restore the exact file,
+  the command fails closed and reports that operator inspection is required.
 - The claim registry does not authenticate to, query, or synchronize with
   GitHub. Import accepts only a caller-supplied identifier manifest and is not
   synchronization: duplicate spellings or stale external state are an
@@ -266,6 +294,8 @@ checks limit other users' data, not that user's own blast radius.
   plaintext message data. A snapshot is checked for SQLite structural and
   foreign-key integrity, but authentication recovery also requires the matching
   separately protected pepper and an operator-tested paired restore procedure.
+  The [host backup runbook](docs/backup-and-recovery.md) keeps scheduling,
+  encryption, retention, and deletion in the operator-controlled host layer.
 - The service cannot enforce filesystem work assignments. Its ownership model
   is cooperative outside the database.
 - SQLite files must not be copied live as an ad hoc backup while WAL mode is in
@@ -278,7 +308,8 @@ checks limit other users' data, not that user's own blast radius.
 Security-relevant changes should preserve tests for authentication isolation,
 scope isolation, fixed status transitions, optimistic concurrency,
 idempotency, strict JSON parsing, terminal-active Unicode/control characters,
-unchanged prose delivery, immutable content and work links, queue privacy,
+unchanged prose delivery, immutable content, claim links, and exact reply links,
+reverse-route scope enforcement, activity omission, queue privacy,
 atomic claim ownership, coordinator/admin creation and assignment boundaries, additive
 import behavior, independent review and self-approval denial, exact scoped
 claim filters, release boundaries, and reminder throttling.

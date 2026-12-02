@@ -15,7 +15,7 @@ from unittest import mock
 import imitation_krab.http_api as http_api
 from imitation_krab import __version__
 from imitation_krab.config import CONTAINER_HOST, DEFAULT_HOST
-from imitation_krab.db import Database
+from imitation_krab.db import Database, DatabaseError
 from imitation_krab.http_api import (
     ConcurrentLimiter,
     JsonRequestError,
@@ -40,6 +40,29 @@ class StrictJSONTests(unittest.TestCase):
             validate_bind_host(CONTAINER_HOST, container_bind=False)
         with self.assertRaisesRegex(ValueError, "only permits"):
             validate_bind_host("192.0.2.10", container_bind=True)
+
+    def test_server_start_requires_explicitly_initialized_complete_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = Database(root / "krab.db", root / "pepper.key")
+            with (
+                mock.patch.object(http_api, "KrabHTTPServer") as server_factory,
+                self.assertRaisesRegex(DatabaseError, "database.*does not exist"),
+            ):
+                http_api.make_server(database, port=0)
+            server_factory.assert_not_called()
+            self.assertFalse(database.path.exists())
+            self.assertFalse(database.pepper_path.exists())
+
+            database.initialize()
+            database.pepper_path.unlink()
+            with (
+                mock.patch.object(http_api, "KrabHTTPServer") as server_factory,
+                self.assertRaisesRegex(DatabaseError, "pepper.*missing"),
+            ):
+                http_api.make_server(database, port=0)
+            server_factory.assert_not_called()
+            self.assertFalse(database.pepper_path.exists())
 
     def test_duplicate_keys_are_rejected_at_every_depth(self) -> None:
         with self.assertRaises(JsonRequestError):
@@ -129,6 +152,33 @@ class StrictJSONTests(unittest.TestCase):
 
 
 class HTTPAPITests(unittest.TestCase):
+    def test_external_id_queue_filter_and_query_bounds(self) -> None:
+        for queue in ("issues", "pull-requests"):
+            path = f"/v1/projects/project-one/{queue}"
+            status, created, _ = self.request(
+                "POST", path, self.primary_token, {"external_id": "Owner/repo#7"},
+                key=f"filter-create-{queue}",
+            )
+            self.assertEqual(status, 201, created)
+            for query, count in (
+                ("external_id=Owner%2Frepo%237", 1),
+                ("external_id=Owner%2Frepo%237&status=available", 1),
+                ("external_id=Owner%2Frepo%237&status=claimed&assignee=bob", 0),
+                ("external_id=owner%2Frepo%237", 0),
+                ("external_id=missing", 0),
+            ):
+                status, result, _ = self.request("GET", f"{path}?{query}", self.bob_token)
+                self.assertEqual(status, 200, result)
+                self.assertEqual(len(result["claims"]), count)
+            for query in (
+                "external_id=", "external_id=" + "x" * 257,
+                "external_id=has+space", "external_id=%C3%A9", "external_id=x%0A",
+                "external_id=x&external_id=y", "external_id=x&unknown=y",
+                "external_id=x&" + "&".join(f"field{index}=x" for index in range(10)),
+            ):
+                status, result, _ = self.request("GET", f"{path}?{query}", self.bob_token)
+                self.assertEqual(status, 400, result)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
@@ -243,6 +293,95 @@ class HTTPAPITests(unittest.TestCase):
         status, health, health_headers = self.request("GET", "/v1/health", None)
         self.assertEqual((status, health), (200, {"status": "ok"}))
         self.assertEqual(health_headers["x-krab-version"], __version__)
+
+    def test_unsupported_methods_and_expect_rejections_use_json_contract(self) -> None:
+        status, data, headers = self.request(
+            "PUT", "/v1/projects", self.alice_token
+        )
+        self.assertEqual(status, 405)
+        self.assertEqual(data["error"]["code"], "method_not_allowed")
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["x-krab-version"], __version__)
+
+        status, data, headers = self.request(
+            "POST",
+            "/v1/projects/project-one/sessions",
+            self.alice_token,
+            extra_headers={
+                "Expect": "100-continue",
+                "Content-Length": "not-an-integer",
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "invalid_request")
+        self.assertEqual(headers["x-krab-version"], __version__)
+
+    def test_http_open_inbox_projection_is_filtered_private_and_bodyless(self) -> None:
+        session_id = self.create_session()
+        status, created, _ = self.request(
+            "POST",
+            f"/v1/projects/project-one/sessions/{session_id}/items",
+            self.alice_token,
+            {
+                "to": "bob",
+                "title": "Untrusted title",
+                "body": "PRIVATE HTTP BODY",
+                "completion_policy": "receipt",
+            },
+            key="http-open-inbox-item-0001",
+        )
+        self.assertEqual(status, 201, created)
+        query = (
+            f"after=0&limit=1&creator=alice&session={session_id}"
+            "&status=open.pending&completion_policy=receipt"
+        )
+        status, result, _ = self.request(
+            "GET",
+            f"/v1/projects/project-one/inbox/open?{query}",
+            self.bob_token,
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["trusted_metadata"]["total_open_items"], 1)
+        self.assertEqual(result["trusted_metadata"]["route_limit"], 100)
+        self.assertEqual(result["trusted_metadata"]["warning_threshold"], 80)
+        self.assertEqual(len(result["items"]), 1)
+        item = result["items"][0]
+        self.assertEqual(
+            item["trusted_metadata"]["item_id"],
+            created["trusted_metadata"]["item_id"],
+        )
+        self.assertEqual(item["untrusted_text"], {"title": "Untrusted title"})
+        serialized = json.dumps(result, sort_keys=True)
+        self.assertNotIn("PRIVATE HTTP BODY", serialized)
+        self.assertNotIn('"body"', serialized)
+        self.assertNotIn("content_risk_flags", serialized)
+
+        status, own_empty, _ = self.request(
+            "GET", "/v1/projects/project-one/inbox/open", self.alice_token
+        )
+        self.assertEqual(status, 200, own_empty)
+        self.assertEqual(own_empty["trusted_metadata"]["total_open_items"], 0)
+        self.assertEqual(own_empty["items"], [])
+
+        for suffix in (
+            "unknown=x",
+            "creator=alice&creator=bob",
+            "status=closed.rejected",
+            "after=-1",
+            "limit=101",
+        ):
+            with self.subTest(query=suffix):
+                status, error, _ = self.request(
+                    "GET",
+                    f"/v1/projects/project-one/inbox/open?{suffix}",
+                    self.bob_token,
+                )
+                self.assertEqual(status, 400, error)
+        status, hidden, _ = self.request(
+            "GET", "/v1/projects/not-a-project/inbox/open", self.bob_token
+        )
+        self.assertEqual(status, 404, hidden)
+        self.assertEqual(hidden["error"]["code"], "scope_not_found")
 
     def test_valid_token_bypasses_shared_failed_authentication_bucket(self) -> None:
         for _ in range(30):
@@ -667,6 +806,70 @@ class HTTPAPITests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(data["error"]["code"], "validation_error")
 
+    def test_http_reply_binding_is_private_and_exact(self) -> None:
+        session_id = self.create_session()
+        item_path = f"/v1/projects/project-one/sessions/{session_id}/items"
+        status, request, _ = self.request(
+            "POST",
+            item_path,
+            self.alice_token,
+            {"to": "bob", "title": "Question", "body": "Please answer."},
+            key="http-reply-request-0001",
+        )
+        self.assertEqual(status, 201, request)
+        request_id = request["trusted_metadata"]["item_id"]
+        self.assertIsNone(request["trusted_metadata"]["in_reply_to_item_id"])
+
+        status, reply, _ = self.request(
+            "POST",
+            item_path,
+            self.bob_token,
+            {
+                "to": "alice",
+                "title": "Answer",
+                "body": "Done.",
+                "in_reply_to_item_id": request_id,
+            },
+            key="http-reply-response-0001",
+        )
+        self.assertEqual(status, 201, reply)
+        self.assertEqual(
+            reply["trusted_metadata"]["in_reply_to_item_id"], request_id
+        )
+
+        status, queue, _ = self.request(
+            "GET",
+            f"/v1/projects/project-one/sessions/{session_id}/queue",
+            self.alice_token,
+        )
+        self.assertEqual(status, 200, queue)
+        self.assertEqual(
+            queue["events"][0]["trusted_metadata"]["in_reply_to_item_id"],
+            request_id,
+        )
+
+        status, activity, _ = self.request(
+            "GET", "/v1/projects/project-one/activity", self.primary_token
+        )
+        self.assertEqual(status, 200, activity)
+        for event in activity["events"]:
+            self.assertNotIn("in_reply_to_item_id", event["trusted_metadata"])
+
+        status, hidden, _ = self.request(
+            "POST",
+            item_path,
+            self.alice_token,
+            {
+                "to": "bob",
+                "title": "Wrong route",
+                "body": "Must fail.",
+                "in_reply_to_item_id": request_id,
+            },
+            key="http-reply-wrong-route-0001",
+        )
+        self.assertEqual(status, 404, hidden)
+        self.assertEqual(hidden["error"]["code"], "item_not_found")
+
     def test_http_private_queue_latest_is_bounded_and_cannot_long_poll(self) -> None:
         session_id = self.create_session()
         item_path = f"/v1/projects/project-one/sessions/{session_id}/items"
@@ -906,7 +1109,7 @@ class HTTPAPITests(unittest.TestCase):
 
         status, filtered, _ = self.request(
             "GET",
-            f"{issue_path}?status=under_review&assignee=bob",
+            f"{issue_path}?status=under_review&assignee=bob&external_id=owner%2Frepository%23501",
             self.primary_token,
         )
         self.assertEqual(status, 200, filtered)
@@ -1033,6 +1236,73 @@ class HTTPAPITests(unittest.TestCase):
                 )
                 self.assertEqual(status, 400, invalid)
                 self.assertEqual(invalid["error"]["code"], code)
+
+    def test_http_claim_submit_atomically_notifies_named_reviewer(self) -> None:
+        issue_path = "/v1/projects/project-one/issues"
+        status, session, _ = self.request(
+            "POST",
+            "/v1/projects/project-one/sessions",
+            self.primary_token,
+            {"label": "Atomic submit", "participants": ["bob"]},
+            key="http-submit-session-0001",
+        )
+        self.assertEqual(status, 201, session)
+        session_id = session["trusted_metadata"]["session_id"]
+        status, imported, _ = self.request(
+            "POST",
+            f"{issue_path}/import",
+            self.primary_token,
+            {"external_ids": ["owner/repository#submit"]},
+            key="http-submit-import-0001",
+        )
+        self.assertEqual(status, 200, imported)
+        claim_id = imported["created"][0]["trusted_metadata"]["claim_id"]
+        status, _, _ = self.request(
+            "POST",
+            f"{issue_path}/{claim_id}/assign",
+            self.primary_token,
+            {"assignee": "bob", "expected_version": 1},
+            key="http-submit-assign-0001",
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request(
+            "PATCH",
+            f"{issue_path}/{claim_id}/status",
+            self.bob_token,
+            {"status": "active", "expected_version": 2},
+            key="http-submit-active-0001",
+        )
+        self.assertEqual(status, 200)
+
+        status, submitted, _ = self.request(
+            "POST",
+            f"{issue_path}/{claim_id}/submit",
+            self.bob_token,
+            {
+                "to": "primary-dev",
+                "session_id": session_id,
+                "expected_version": 3,
+                "body": "Candidate is ready for review.",
+            },
+            key="http-submit-atomic-0001",
+        )
+        self.assertEqual(status, 200, submitted)
+        self.assertEqual(submitted["trusted_metadata"]["action"], "submitted")
+        self.assertEqual(
+            submitted["claim"]["trusted_metadata"]["status"], "under_review"
+        )
+        notification = submitted["notification"]["trusted_metadata"]
+        self.assertEqual(notification["recipient"]["handle"], "primary-dev")
+        self.assertEqual(notification["completion_policy"], "receipt")
+
+        status, inbox, _ = self.request(
+            "GET", "/v1/projects/project-one/inbox?unread=1", self.primary_token
+        )
+        self.assertEqual(status, 200, inbox)
+        self.assertEqual(
+            [event["trusted_metadata"]["item_id"] for event in inbox["events"]],
+            [submitted["trusted_metadata"]["notification_item_id"]],
+        )
 
     def test_mutation_requires_idempotency_key(self) -> None:
         body = json.dumps({"label": "No key", "participants": ["alice"]}).encode()

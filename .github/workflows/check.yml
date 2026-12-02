@@ -1,0 +1,52 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - name: Check out the reviewed tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Select Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install development dependencies
+        run: python -m pip install -e '.[test]'
+      - name: Run the complete branch-aware suite
+        run: |
+          python -m coverage run --branch -m unittest discover -s tests -v
+          python -m coverage report
+      - name: Build distributions
+        run: python -m build
+      - name: Install and smoke-test the wheel
+        run: |
+          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$wheel"
+          python -m venv "$RUNNER_TEMP/krab-wheel"
+          "$RUNNER_TEMP/krab-wheel/bin/python" -m pip install --no-deps "$wheel"
+          "$RUNNER_TEMP/krab-wheel/bin/krab" --version
+
+  required:
+    name: required
+    if: ${{ always() }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every supported-version job
+        run: test '${{ needs.verify.result }}' = success

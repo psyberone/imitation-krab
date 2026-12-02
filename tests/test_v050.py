@@ -271,7 +271,11 @@ class V050ServiceTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "version_conflict")
         self.assertEqual(
             caught.exception.details,
-            {"expected_version": 999, "current_version": 4},
+            {
+                "expected_version": 999,
+                "current_version": 4,
+                "current_status": "under_review",
+            },
         )
 
         session_without_assignee = self._session(
@@ -434,6 +438,14 @@ class V050MigrationTests(unittest.TestCase):
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
                     );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
+                    );
                     INSERT INTO events(project_id) VALUES ('prj_legacy');
                     """)
                 conn.commit()
@@ -515,6 +527,14 @@ class V050MigrationTests(unittest.TestCase):
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     INSERT INTO audit_log(
                         actor_user_id, action, target, details_json, created_at

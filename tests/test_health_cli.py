@@ -15,6 +15,16 @@ from imitation_krab.config import MAX_REQUEST_BYTES
 
 
 class HealthCommandTests(unittest.TestCase):
+    def test_top_level_help_describes_liveness_probe(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn(
+            "health probe daemon liveness without credentials",
+            " ".join(output.getvalue().split()),
+        )
+
     def run_health(self, *, body=b'{"status":"ok"}', version=__version__,
                    status=200, failure=None, human=False, server=None,
                    global_json=False):
@@ -57,7 +67,7 @@ class HealthCommandTests(unittest.TestCase):
                 self.assertEqual(json.loads(output), {
                     "status": "ok", "server_version": version,
                 })
-                self.assertEqual(connection.call_args.args, ("localhost", 9876))
+                self.assertEqual(connection.call_args.args, ("127.0.0.1", 9876))
                 request = connection.return_value.request.call_args
                 self.assertEqual(request.args, ("GET", "/v1/health"))
                 self.assertNotIn("Authorization", request.kwargs["headers"])
@@ -114,14 +124,20 @@ class HealthCommandTests(unittest.TestCase):
             with self.subTest(case=repr(case)[:100]):
                 result, output, error, connection = self.run_health(**case)
                 self.assertEqual(result, 1)
-                self.assertEqual(output, "")
-                self.assertIn("error:", error)
-                self.assertNotIn("\x1b", error)
+                document = json.loads(output)
+                self.assertIn(
+                    document["error"]["code"],
+                    {"transport_error", "http_error", "invalid_server_response"},
+                )
+                self.assertNotIn("\x1b", output)
+                self.assertEqual(error, "")
                 connection.return_value.close.assert_called_once_with()
 
     def test_rejects_non_loopback_server(self):
         result, output, error, connection = self.run_health(server="http://example.com")
         self.assertEqual(result, 1)
-        self.assertEqual(output, "")
-        self.assertIn("loopback", error)
+        document = json.loads(output)
+        self.assertEqual(document["error"]["code"], "client_validation_error")
+        self.assertIn("loopback", document["error"]["message"])
+        self.assertEqual(error, "")
         connection.assert_not_called()

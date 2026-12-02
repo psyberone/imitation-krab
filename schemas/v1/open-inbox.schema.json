@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/psyberone/imitation-krab/schemas/v1/open-inbox.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["trusted_metadata", "items"],
+  "properties": {
+    "trusted_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_key", "after", "next_cursor", "total_open_items",
+        "route_limit", "warning_threshold", "routes", "routes_truncated"
+      ],
+      "properties": {
+        "project_key": {"type": "string"},
+        "after": {"type": "integer", "minimum": 0},
+        "next_cursor": {"type": "integer", "minimum": 0},
+        "total_open_items": {"type": "integer", "minimum": 0},
+        "route_limit": {"const": 100},
+        "warning_threshold": {"const": 80},
+        "routes": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {"$ref": "resources.schema.json#/$defs/route_capacity"}
+        },
+        "routes_truncated": {"type": "boolean"}
+      }
+    },
+    "items": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {"$ref": "resources.schema.json#/$defs/open_inbox_item"}
+    }
+  }
+}

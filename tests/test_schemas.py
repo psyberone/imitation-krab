@@ -5,19 +5,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
-try:
-    from jsonschema import Draft202012Validator
-    from referencing import Registry, Resource
-except ImportError:  # The runtime deliberately has no third-party dependencies.
-    Draft202012Validator = None  # type: ignore[assignment]
-    Registry = None  # type: ignore[assignment]
-    Resource = None  # type: ignore[assignment]
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
 from imitation_krab.db import Database
 from imitation_krab.service import Service
 
 
 class SchemaFileTests(unittest.TestCase):
+    def test_held_claim_status_is_published(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
+        resources = json.loads((root / "resources.schema.json").read_text())["$defs"]
+        self.assertEqual(
+            resources["claim"]["properties"]["trusted_metadata"]["properties"][
+                "status"
+            ]["enum"],
+            ["available", "claimed", "active", "held", "under_review", "done"],
+        )
+
     def test_item_policy_is_published_on_every_item_surface(self) -> None:
         root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
 
@@ -39,6 +44,26 @@ class SchemaFileTests(unittest.TestCase):
                 self.assertEqual(metadata["properties"]["completion_policy"],
                                  {"enum": ["workflow", "receipt"]})
 
+    def test_reply_binding_is_published_only_on_private_item_surfaces(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
+        resources = json.loads((root / "resources.schema.json").read_text())["$defs"]
+        expected = {
+            "oneOf": [
+                {"type": "null"},
+                {"type": "string", "pattern": "^itm_[0-9a-f]{32}$"},
+            ]
+        }
+        for name in ("item", "event"):
+            with self.subTest(resource=name):
+                metadata = resources[name]["properties"]["trusted_metadata"]
+                self.assertIn("in_reply_to_item_id", metadata["required"])
+                self.assertEqual(
+                    metadata["properties"]["in_reply_to_item_id"], expected
+                )
+        activity = resources["activity_event"]["properties"]["trusted_metadata"]
+        self.assertNotIn("in_reply_to_item_id", activity["required"])
+        self.assertNotIn("in_reply_to_item_id", activity["properties"])
+
     def test_schema_catalog_is_parseable_and_all_local_refs_exist(self) -> None:
         root = Path(__file__).resolve().parents[1] / "schemas" / "v1"
         expected = {
@@ -55,12 +80,14 @@ class SchemaFileTests(unittest.TestCase):
             "inbox-ack.schema.json",
             "item.schema.json",
             "my-claims.schema.json",
+            "open-inbox.schema.json",
             "project-list.schema.json",
             "queue.schema.json",
             "resources.schema.json",
             "review-result.schema.json",
             "session-list.schema.json",
             "session.schema.json",
+            "submission-result.schema.json",
             "whoami.schema.json",
         }
         self.assertEqual({path.name for path in root.glob("*.json")}, expected)
@@ -89,10 +116,6 @@ class SchemaFileTests(unittest.TestCase):
                         self.assertTrue((root / file_part).is_file(), reference)
 
 
-@unittest.skipUnless(
-    Draft202012Validator is not None,
-    "install the optional jsonschema package to validate response examples",
-)
 class ResponseSchemaTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -245,6 +268,10 @@ class ResponseSchemaTests(unittest.TestCase):
             self.service.get_project_inbox(self.bob, "project-one"),
         )
         self.validate(
+            "open-inbox.schema.json",
+            self.service.get_open_inbox(self.bob, "project-one"),
+        )
+        self.validate(
             "activity.schema.json",
             self.service.get_project_activity(self.bob, "project-one"),
         )
@@ -265,14 +292,20 @@ class ResponseSchemaTests(unittest.TestCase):
             {"status": "active", "expected_version": 2},
             "schema-claim-active-0001",
         )
-        self.service.change_work_status(
+        submission = self.service.submit_work(
             self.bob,
             "project-one",
             "issue",
             claim_id,
-            {"status": "under_review", "expected_version": 3},
+            {
+                "to": "alice",
+                "session_id": session_id,
+                "expected_version": 3,
+                "body": "Ready for review.",
+            },
             "schema-claim-submit-0001",
-        )
+        ).payload
+        self.validate("submission-result.schema.json", submission)
         review = self.service.review_work(
             self.alice,
             "project-one",
@@ -308,7 +341,49 @@ class ResponseSchemaTests(unittest.TestCase):
                 "error": {
                     "code": "version_conflict",
                     "message": "work-claim version has changed",
-                    "details": {"expected_version": 3, "current_version": 4},
+                    "details": {
+                        "expected_version": 3,
+                        "current_version": 4,
+                        "current_status": "under_review",
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "invalid_transition",
+                    "message": "status transition is not permitted for this actor",
+                    "details": {
+                        "current_status": "open.pending",
+                        "requested_status": "open.in_progress",
+                        "authorized_actors": ["recipient"],
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "already_terminal",
+                    "message": "work item is already terminal",
+                    "details": {
+                        "expected_version": 1,
+                        "current_version": 2,
+                        "current_status": "closed.handled",
+                        "requested_status": "closed.handled",
+                    },
+                }
+            },
+        )
+        self.validate(
+            "error.schema.json",
+            {
+                "error": {
+                    "code": "transport_error",
+                    "message": "server unavailable: connection refused",
                 }
             },
         )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -89,6 +90,60 @@ class ServiceFixture(unittest.TestCase):
 
 
 class ServiceTests(ServiceFixture):
+    def test_external_id_queue_filter(self) -> None:
+        external_id = "Owner/repository#123"
+        for kind in ("issue", "pull_request"):
+            created = self.create_claim(
+                kind=kind, external_id=external_id, key=f"filter-create-{kind}"
+            ).payload["trusted_metadata"]
+            self.create_claim(
+                actor=self.mallory, project="project-two", kind=kind,
+                external_id=external_id, key=f"filter-other-{kind}",
+            )
+            self.service.claim_work(
+                self.bob, "project-one", kind, created["claim_id"],
+                {"expected_version": 1}, f"filter-claim-{kind}",
+            )
+            for filters, count in (
+                ({}, 1), ({"status": "claimed", "assignee": "bob"}, 1),
+                ({"status": "available"}, 0), ({"assignee": "alice"}, 0),
+            ):
+                result = self.service.list_work_claims(
+                    self.bob, "project-one", kind, external_id=external_id, **filters
+                )
+                self.assertEqual(result["trusted_metadata"]["count"], count)
+                self.assertEqual(len(result["claims"]), count)
+                if count:
+                    self.assertEqual(
+                        result["claims"][0]["trusted_metadata"]["claim_id"],
+                        created["claim_id"],
+                    )
+            for missing in ("owner/repository#123", "Owner/repository#12", "missing"):
+                self.assertEqual(self.service.list_work_claims(
+                    self.bob, "project-one", kind, external_id=missing
+                )["claims"], [])
+        self.create_claim(external_id="x" * 256, key="filter-boundary-0001")
+        self.assertEqual(len(self.service.list_work_claims(
+            self.bob, "project-one", "issue", external_id="x" * 256
+        )["claims"]), 1)
+        for project in ("project-two", "not-found"):
+            with self.assertRaises(ServiceError) as caught:
+                self.service.list_work_claims(
+                    self.bob, project, "issue", external_id=external_id
+                )
+            self.assertEqual(caught.exception.status, 404)
+
+    def test_external_id_queue_filter_rejects_malformed_input(self) -> None:
+        for value in (
+            "", "x" * 257, "has space", "é", "x\n", "x' OR 1=1", 1, [], {},
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ServiceError) as caught:
+                    self.service.list_work_claims(
+                        self.bob, "project-one", "issue", external_id=value
+                    )
+                self.assertEqual(caught.exception.status, 400)
+
     def test_send_body_sources_preserve_server_utf8_byte_limit(self) -> None:
         for multibyte, boundary_body in (
             (False, ("a" * 1023 + "\n") * 16),
@@ -299,6 +354,14 @@ class ServiceTests(ServiceFixture):
                 "finish-claim-too-early-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "current_status": "active",
+                "requested_status": "done",
+                "authorized_actors": [],
+            },
+        )
 
         submitted = self.service.change_work_status(
             self.bob,
@@ -338,6 +401,10 @@ class ServiceTests(ServiceFixture):
                 "release-claim-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {"current_status": "done", "authorized_actors": []},
+        )
 
     def test_review_requires_an_independent_coordinator_and_is_idempotent(self) -> None:
         _, coordinator_token = self.db.create_user("primary-dev")
@@ -1497,6 +1564,52 @@ class ServiceTests(ServiceFixture):
             self.db.backup(failed_path)
         self.assertFalse(failed_path.exists())
 
+    def test_backup_and_matching_pepper_restore_credentials(self) -> None:
+        recovery_root = Path(self.temporary.name) / "isolated-recovery"
+        recovery_root.mkdir(mode=0o700)
+        recovery_root.chmod(0o700)
+        backup_path = recovery_root / "krab.db"
+        recovered_pepper = recovery_root / "pepper.key"
+
+        self.db.backup(backup_path)
+        recovered_pepper.write_bytes(self.db.pepper_path.read_bytes())
+        recovered_pepper.chmod(0o600)
+
+        restored = Database(backup_path, recovered_pepper)
+        actor = restored.authenticate(self.alice_token)
+        self.assertIsNotNone(actor)
+        assert actor
+        self.assertEqual(actor["handle"], "alice")
+        with closing(restored.connect_read_only()) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA quick_check").fetchone()[0], "ok"
+            )
+            self.assertEqual(
+                connection.execute("PRAGMA foreign_key_check").fetchall(), []
+            )
+
+        wrong_pepper = recovery_root / "wrong-pepper.key"
+        wrong_pepper.write_bytes(b"x" * 32)
+        wrong_pepper.chmod(0o600)
+        self.assertIsNone(
+            Database(backup_path, wrong_pepper).authenticate(self.alice_token)
+        )
+
+    def test_host_backup_reference_script_has_valid_shell_syntax(self) -> None:
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "docs"
+            / "examples"
+            / "krab-host-backup.sh"
+        )
+        completed = subprocess.run(
+            ["/bin/sh", "-n", str(script)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_backup_rejects_and_removes_foreign_key_corruption(self) -> None:
         conn = self.db.connect()
         try:
@@ -1640,6 +1753,34 @@ class ServiceTests(ServiceFixture):
             self.db.authenticate(self.alice_token)
 
         self.assertFalse(self.db.pepper_path.exists())
+
+    def test_missing_live_database_fails_closed_without_reinitializing(self) -> None:
+        self.db.path.unlink()
+
+        with self.assertRaisesRegex(DatabaseError, "database.*does not exist"):
+            self.db.authenticate(self.alice_token)
+
+        self.assertFalse(self.db.path.exists())
+
+        self.db.pepper_path.unlink()
+        with self.assertRaisesRegex(DatabaseError, "pepper.*missing"):
+            self.db.create_user("not-initialized")
+        self.assertFalse(self.db.path.exists())
+        self.assertFalse(self.db.pepper_path.exists())
+
+    def test_live_database_open_does_not_recreate_file_lost_during_validation(
+        self,
+    ) -> None:
+        class VanishingDatabase(Database):
+            def _reject_symlink(self, path: Path, *, allow_missing: bool) -> None:
+                Database._reject_symlink(path, allow_missing=allow_missing)
+                if path == self.path and not allow_missing:
+                    path.unlink()
+
+        vanishing = VanishingDatabase(self.db.path, self.db.pepper_path)
+        with self.assertRaises(sqlite3.OperationalError):
+            vanishing.connect()
+        self.assertFalse(self.db.path.exists())
 
     def test_inventory_and_backup_do_not_create_or_migrate_source_state(self) -> None:
         root = Path(self.temporary.name) / "read-only"
@@ -1812,6 +1953,14 @@ class ServiceTests(ServiceFixture):
                 "wrong-actor-0001",
             )
         self.assertEqual(caught.exception.code, "invalid_transition")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "current_status": "open.pending",
+                "requested_status": "open.in_progress",
+                "authorized_actors": ["recipient"],
+            },
+        )
 
         progress = self.service.change_status(
             self.bob,
@@ -1833,6 +1982,14 @@ class ServiceTests(ServiceFixture):
                 "stale-item-0001",
             )
         self.assertEqual(caught.exception.code, "version_conflict")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "expected_version": 1,
+                "current_version": 2,
+                "current_status": "open.in_progress",
+            },
+        )
 
         review = self.service.change_status(
             self.bob,
@@ -2206,15 +2363,23 @@ class DatabaseMigrationTests(unittest.TestCase):
                     );
                     CREATE TABLE items (
                         id TEXT PRIMARY KEY,
-                        project_id TEXT NOT NULL
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
                     );
                     INSERT INTO projects(id) VALUES ('prj_legacy');
-                    INSERT INTO items(id, project_id)
-                    VALUES ('itm_legacy', 'prj_legacy');
+                    INSERT INTO items(
+                        id, project_id, session_id, creator_id, recipient_id, status
+                    ) VALUES (
+                        'itm_legacy', 'prj_legacy', 'ses_legacy', 'usr_creator',
+                        'usr_recipient', 'open.pending'
+                    );
                     """)
                 conn.commit()
             database_path.chmod(0o600)
@@ -2292,6 +2457,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     """)
                 conn.commit()
@@ -2375,6 +2548,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                     CREATE TABLE events (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
                         project_id TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        creator_id TEXT NOT NULL,
+                        recipient_id TEXT NOT NULL,
+                        status TEXT NOT NULL
                     );
                     """)
                 conn.commit()

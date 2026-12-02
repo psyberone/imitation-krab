@@ -5,7 +5,7 @@ import sqlite3
 from unittest.mock import patch
 
 from test_service import ServiceFixture
-from imitation_krab.db import DatabaseError
+from imitation_krab.db import DatabaseError, SCHEMA_VERSION
 from imitation_krab.service import ServiceError
 
 
@@ -46,6 +46,24 @@ class ReceiptTests(ServiceFixture):
         self.assertEqual(before["work_claim_review_requests"], after["work_claim_review_requests"])
         self.assertEqual(len(after["events"]), len(before["events"]) + 1)
         self.assertEqual(after["deliveries"][-1][1], self.alice["id"])
+        with self.assertRaises(ServiceError) as caught:
+            self.change(
+                meta["item_id"],
+                self.bob,
+                version=1,
+                key="another-handle-actionable-0001",
+            )
+        self.assertEqual(caught.exception.code, "already_terminal")
+        self.assertEqual(
+            caught.exception.details,
+            {
+                "expected_version": 1,
+                "current_version": 2,
+                "current_status": "closed.handled",
+                "requested_status": "closed.handled",
+            },
+        )
+        self.assertEqual(after, self.snapshot())
         for actor, version in ((self.bob, 1), (self.bob, 2), (self.alice, 2)):
             with self.assertRaises(ServiceError):
                 self.change(meta["item_id"], actor, version=version, key="another-handle-0001")
@@ -170,7 +188,10 @@ class ReceiptTests(ServiceFixture):
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(conn.execute("SELECT version FROM schema_meta").fetchone()[0], 7)
+            self.assertEqual(
+                conn.execute("SELECT version FROM schema_meta").fetchone()[0],
+                SCHEMA_VERSION,
+            )
             row = conn.execute("SELECT * FROM items WHERE id = ?", (item,)).fetchone()
             self.assertEqual(row["completion_policy"], "workflow")
             self.assertEqual(tuple(row[column["name"]] for column in conn.execute(

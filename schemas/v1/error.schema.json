@@ -12,7 +12,23 @@
       "properties": {
         "code": {"type": "string"},
         "message": {"type": "string"},
-        "details": {"type": "object"}
+        "details": {
+          "type": "object",
+          "properties": {
+            "expected_version": {"type": "integer", "minimum": 1},
+            "current_version": {"type": "integer", "minimum": 1},
+            "current_status": {"type": "string"},
+            "requested_status": {"type": "string"},
+            "required_status": {"type": "string"},
+            "authorized_actors": {
+              "type": "array",
+              "items": {
+                "enum": ["creator", "recipient", "assignee", "coordinator", "admin"]
+              },
+              "uniqueItems": true
+            }
+          }
+        }
       }
     }
   }

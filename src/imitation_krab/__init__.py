@@ -1,3 +1,3 @@
 """imitation_krab: a local, scoped work mailbox for software agents."""
 
-__version__ = "0.6.6"
+__version__ = "0.8.2"
