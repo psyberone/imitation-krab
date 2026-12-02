@@ -1,0 +1,72 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  wheel:
+    name: Publish verified wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tagged tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Select the minimum supported Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.11"
+      - name: Build the universal wheel
+        run: |
+          set -euo pipefail
+          python -m pip install 'build>=1.2.2,<2'
+          python -m build --wheel
+      - name: Verify tag, clean install, schemas, and checksum
+        run: |
+          set -euo pipefail
+          version="$(PYTHONPATH=src python -c 'from imitation_krab import __version__; print(__version__)')"
+          test "$GITHUB_REF_NAME" = "v$version"
+
+          wheel="$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)"
+          test -n "$wheel"
+          test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
+
+          venv="$RUNNER_TEMP/krab-release"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-deps "$wheel"
+          test "$("$venv/bin/krab" --version)" = "$version"
+
+          installed="$venv/share/imitation-krab/schemas/v1"
+          test -d "$installed"
+          test "$(find schemas/v1 -maxdepth 1 -type f -name '*.schema.json' | wc -l)" \
+            -eq "$(find "$installed" -maxdepth 1 -type f -name '*.schema.json' | wc -l)"
+          for schema in schemas/v1/*.schema.json; do
+            cmp "$schema" "$installed/$(basename "$schema")"
+          done
+
+          wheel_name="$(basename "$wheel")"
+          (
+            cd dist
+            sha256sum "$wheel_name" > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+      - name: Attach the wheel to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          wheel="$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --title "imitation-krab ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            "$wheel" dist/SHA256SUMS \
+            --clobber

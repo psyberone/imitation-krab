@@ -58,9 +58,8 @@ a merged release.
 
 The current lanes are:
 
-- `0.8.1` is the current stable release branch.
-- `0.8.2` is the active corrective branch until its release is explicitly
-  approved.
+- `0.8.2` is the current tagged and deployed release branch.
+- `0.8.3` is the active bounded feature branch.
 - `main` may contain integrated release work but carries no stability promise.
 
 Base maintenance work on the applicable stable release branch. Bring a stable
@@ -114,9 +113,9 @@ tests use local socket pairs and should not require permission to bind a port.
 - Update README and security documentation when commands, deployment steps,
   visibility, trust boundaries, or compatibility change.
 
-Do not weaken loopback-only deployment, token handling, terminal-safe output,
-bounded pagination/long polling, or database-size protections without a clear
-threat-model review.
+Do not weaken loopback-by-default deployment, exact container-host opt-in,
+token handling, terminal-safe output, bounded pagination/long polling, or
+database-size protections without a clear threat-model review.
 
 ## Pull requests
 
@@ -136,3 +135,15 @@ behavioral change.
 Agent-assisted contributions are welcome. The submitting contributor remains
 responsible for reviewing the resulting diff, preserving source attribution,
 running the verification, and explaining the change accurately.
+
+## Releases
+
+The package version in `pyproject.toml` and `imitation_krab.__version__` must
+match. An annotated `vX.Y.Z` tag triggers the pinned release workflow, which
+refuses a tag/version mismatch, builds and clean-installs one universal wheel,
+compares the installed schema catalog to the tagged source, and verifies its
+SHA-256 checksum before upload. The workflow creates the GitHub release when
+needed and attaches only the wheel and `SHA256SUMS`.
+
+Do not hand-publish a release wheel from an untagged tree. Krab does not publish
+to PyPI and does not maintain a separate client package.

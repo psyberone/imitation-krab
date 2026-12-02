@@ -23,15 +23,18 @@ from .config import (
     CONTAINER_HOST,
     DEFAULT_HOST,
     DEFAULT_PORT,
+    LOOPBACK_HOSTS,
     MAX_BODY_BYTES,
     MAX_CLAIM_IMPORT_ENTRIES,
     MAX_LONG_POLL_SECONDS,
     MAX_QUEUE_LIMIT,
     MAX_REQUEST_BYTES,
+    client_allowed_server_hosts,
     default_db_path,
     default_pepper_path,
     default_server_url,
     default_token_file,
+    server_allowed_hosts,
 )
 from .db import TOKEN_RE, Database, DatabaseError, TokenDeliveryReceipt
 from .http_api import serve
@@ -144,10 +147,16 @@ WAIT_MAX_SECONDS = 24 * 60 * 60
 
 
 def _server_address(base_url: str) -> tuple[str, int]:
-    parsed = urlsplit(base_url)
+    try:
+        parsed = urlsplit(base_url)
+        hostname = parsed.hostname
+        allowed_hosts = LOOPBACK_HOSTS | client_allowed_server_hosts()
+    except ValueError as exc:
+        raise ClientError(str(exc)) from exc
     if (
         parsed.scheme != "http"
-        or parsed.hostname not in {"127.0.0.1", "localhost"}
+        or hostname is None
+        or hostname.lower() not in allowed_hosts
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path not in {"", "/"}
@@ -155,14 +164,19 @@ def _server_address(base_url: str) -> tuple[str, int]:
         or parsed.fragment
     ):
         raise ClientError(
-            "server URL must be an HTTP loopback origin without credentials or a path"
+            "server URL must be an HTTP origin whose host is loopback or "
+            "explicitly listed in KRAB_ALLOWED_SERVER_HOSTS, without "
+            "credentials or a path"
         )
     try:
-        port = parsed.port or DEFAULT_PORT
+        parsed_port = parsed.port
     except ValueError as exc:
         raise ClientError("server URL contains an invalid port") from exc
-    host = DEFAULT_HOST if parsed.hostname == "localhost" else parsed.hostname
-    assert host is not None
+    port = DEFAULT_PORT if parsed_port is None else parsed_port
+    if not 1 <= port <= 65535:
+        raise ClientError("server URL contains an invalid port")
+    normalized_hostname = hostname.lower()
+    host = DEFAULT_HOST if normalized_hostname == "localhost" else normalized_hostname
     return host, port
 
 
@@ -362,7 +376,12 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         "--pepper-file", type=Path, default=None, help=argparse.SUPPRESS
     )
     parser.add_argument(
-        "--server", default=default_server_url(), help="server base URL"
+        "--server",
+        default=default_server_url(),
+        help=(
+            "server base URL; non-loopback hosts require exact opt-in through "
+            "KRAB_ALLOWED_SERVER_HOSTS"
+        ),
     )
     parser.add_argument("--token-file", type=Path, default=default_token_file())
     parser.add_argument(
@@ -379,7 +398,14 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
         help="print machine-readable JSON",
     )
 
-    serve_parser = sub.add_parser("serve", help="run the local daemon")
+    serve_parser = sub.add_parser(
+        "serve",
+        help="run the local daemon",
+        description=(
+            "Run the local daemon. Additional exact container Host names "
+            "require KRAB_ALLOWED_HOSTS."
+        ),
+    )
     serve_parser.add_argument("--host", default=DEFAULT_HOST, choices=[DEFAULT_HOST])
     serve_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     serve_parser.add_argument(
@@ -776,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
                 host,
                 args.port,
                 container_bind=args.container_bind,
+                allowed_hosts=server_allowed_hosts(),
             )
             return 0
         if args.command == "admin":

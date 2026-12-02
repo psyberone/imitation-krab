@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 import json
 import logging
+import re
 import secrets
 import signal
 import sqlite3
@@ -19,14 +20,19 @@ from .config import (
     CONTAINER_HOST,
     DEFAULT_HOST,
     DEFAULT_PORT,
+    LOOPBACK_HOSTS,
     MAX_LONG_POLLS_PER_USER,
     MAX_REQUEST_BYTES,
+    parse_host_allowlist,
 )
 from .db import Database
 from .service import MutationResult, Service, ServiceError
 
 LOG = logging.getLogger("imitation_krab.http")
 CLAIM_QUEUE_KINDS = {"issues": "issue", "pull-requests": "pull_request"}
+HOST_HEADER_RE = re.compile(
+    r"\A(?P<hostname>[A-Za-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?\Z"
+)
 
 
 class JsonRequestError(ValueError):
@@ -181,13 +187,20 @@ class KrabHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
-    def __init__(self, address: tuple[str, int], database: Database):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        database: Database,
+        *,
+        allowed_hosts: frozenset[str] = frozenset(),
+    ):
         self._request_slots = threading.BoundedSemaphore(32)
         super().__init__(address, KrabRequestHandler)
         self.database = database
         self.service = Service(database)
         self.limiter = SlidingWindowLimiter()
         self.long_polls = ConcurrentLimiter()
+        self.allowed_hosts = LOOPBACK_HOSTS | allowed_hosts
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._request_slots.acquire(blocking=False):
@@ -834,11 +847,18 @@ class KrabRequestHandler(BaseHTTPRequestHandler):
             raise ServiceError(
                 400, "invalid_headers", "exactly one Host header is required"
             )
-        host = hosts[0].strip().lower()
-        host_name = host.rsplit(":", 1)[0] if ":" in host else host
-        if host_name not in {"127.0.0.1", "localhost"}:
+        host = hosts[0].strip()
+        match = HOST_HEADER_RE.fullmatch(host)
+        if match is None:
+            raise ServiceError(400, "invalid_headers", "Host header is malformed")
+        port = match.group("port")
+        if port is not None and not 1 <= int(port, 10) <= 65535:
+            raise ServiceError(400, "invalid_headers", "Host header is malformed")
+        host_name = match.group("hostname").lower()
+        allowed_hosts = getattr(self.server, "allowed_hosts", LOOPBACK_HOSTS)
+        if host_name not in allowed_hosts:
             raise ServiceError(
-                400, "invalid_headers", "Host must identify the loopback service"
+                400, "invalid_headers", "Host is not allowed for this service"
             )
         for name in (
             "Authorization",
@@ -952,10 +972,17 @@ def make_server(
     port: int = DEFAULT_PORT,
     *,
     container_bind: bool = False,
+    allowed_hosts: frozenset[str] = frozenset(),
 ) -> KrabHTTPServer:
     validate_bind_host(host, container_bind=container_bind)
+    if allowed_hosts:
+        allowed_hosts = parse_host_allowlist(
+            ",".join(sorted(allowed_hosts)), variable="allowed_hosts"
+        )
     database.prepare_existing()
-    return KrabHTTPServer((host, port), database)
+    return KrabHTTPServer(
+        (host, port), database, allowed_hosts=allowed_hosts
+    )
 
 
 _ShutdownSignalState = tuple[
@@ -1016,8 +1043,15 @@ def serve(
     port: int = DEFAULT_PORT,
     *,
     container_bind: bool = False,
+    allowed_hosts: frozenset[str] = frozenset(),
 ) -> None:
-    server = make_server(database, host, port, container_bind=container_bind)
+    server = make_server(
+        database,
+        host,
+        port,
+        container_bind=container_bind,
+        allowed_hosts=allowed_hosts,
+    )
     shutdown_signals = _install_shutdown_signal_handlers(server)
     address = server.server_address[0]
     actual_port = server.server_address[1]

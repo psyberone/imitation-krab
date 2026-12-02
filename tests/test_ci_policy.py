@@ -51,6 +51,44 @@ class CIPolicyTests(unittest.TestCase):
                     any(dependency.startswith(name) for dependency in test_dependencies)
                 )
 
+    def test_tag_release_publishes_only_verified_wheel_and_checksum(self) -> None:
+        workflow = (self.root / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        for expected in (
+            'tags: ["v*"]',
+            "contents: write",
+            "persist-credentials: false",
+            "python -m build --wheel",
+            'test "$GITHUB_REF_NAME" = "v$version"',
+            "pip install --no-deps",
+            "schemas/v1",
+            'cmp "$schema" "$installed/$(basename "$schema")"',
+            "sha256sum",
+            "sha256sum --check SHA256SUMS",
+            "gh release create",
+            "gh release upload",
+            "SHA256SUMS",
+            "--clobber",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, workflow)
+
+        actions = re.findall(r"^\s*uses:\s*(\S+)", workflow, re.MULTILINE)
+        self.assertEqual(len(actions), 2)
+        for action in actions:
+            with self.subTest(action=action):
+                self.assertRegex(
+                    action,
+                    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$",
+                )
+
+        lowered = workflow.lower()
+        self.assertNotIn("pypi", lowered)
+        self.assertNotIn("twine", lowered)
+        self.assertNotIn("workflow_dispatch", lowered)
+        self.assertNotIn("dist/*", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()
