@@ -18,7 +18,7 @@ not silently override a newer decision recorded here.
 | --- | --- | --- | --- |
 | `v0.8.1` | Latest tagged release | Bounded current-open inbox projection and route-capacity warnings | None |
 | `0.8.2` | Corrective candidate; deployed locally | Five Gates correctness, recovery, packaging, and CI remediation; schema remains 10 | Open the GitHub PR, merge, tag `v0.8.2`, and synchronize GitLab |
-| `0.8.3` | Planned; implementation not started | Opt-in sibling-container access and an official wheel release asset | Complete the 0.8.2 release, create the two tracked work items below, implement, review, and release |
+| `0.8.3` | Planned; implementation not started | Opt-in sibling-container access and an official wheel release asset | Complete the 0.8.2 release, implement [#21](https://github.com/psyberone/imitation-krab/issues/21) and [#22](https://github.com/psyberone/imitation-krab/issues/22), review, and release |
 
 The deployed server and system CLI currently run 0.8.2 at commit
 `a6871844bd982358e5b4ced75f393c7d5c75f438`. The GitHub branch is published and
@@ -58,7 +58,7 @@ silently widened; it is not a second API specification.
 
 ## Accepted 0.8.3 scope
 
-### R083-1: explicit sibling-container server origin
+### R083-1: explicit sibling-container server origin ([#21](https://github.com/psyberone/imitation-krab/issues/21))
 
 Support an exact, bounded allowlist for named hosts on a private container
 network. Loopback remains the default and requires no new configuration.
@@ -85,7 +85,7 @@ configuration, Host-header validation, URL credential/path rejection, and
 normal loopback behavior. This work adds no endpoint, authorization grant,
 workflow state, database column, or schema migration.
 
-### R083-2: official wheel release asset
+### R083-2: official wheel release asset ([#22](https://github.com/psyberone/imitation-krab/issues/22))
 
 Publish the existing universal distribution as an official release artifact;
 do not create a second client-only package.
@@ -106,8 +106,7 @@ endpoint are not part of 0.8.3.
 
 1. The 0.8.2 release is landed and tagged, and 0.8.3 starts from that exact
    baseline.
-2. Both accepted items have GitHub issues, or local work IDs if forge access is
-   still unavailable.
+2. Both accepted items remain bounded by their GitHub issues and this roadmap.
 3. Public CLI help, README deployment guidance, security invariants, and tests
    describe the same allowlist contract.
 4. Happy paths, sad paths, and focused mutations cover both sides of the
@@ -121,19 +120,21 @@ endpoint are not part of 0.8.3.
 
 ## Tracker reconciliation
 
-These open GitHub issues describe work already shipped and should be closed
-with the implementing release noted; they are not 0.8.3 scope.
+These GitHub issues described work already shipped. They were closed on
+2026-12-02 with the implementing releases and retained boundaries noted; they
+are not 0.8.3 scope.
 
 | Issue | Disposition |
 | --- | --- |
-| [#12](https://github.com/psyberone/imitation-krab/issues/12) atomic claim submit-and-notify | Implemented in 0.8.0 as `claim-submit` |
-| [#19](https://github.com/psyberone/imitation-krab/issues/19) bounded held claim | Implemented in 0.8.0; structured dependencies remain rejected |
-| [#16](https://github.com/psyberone/imitation-krab/issues/16) current-open inbox and capacity warnings | Implemented in 0.8.1 |
-| [#15](https://github.com/psyberone/imitation-krab/issues/15) route-cap incident parent | Accepted sub-work is complete; cursor-driven or wildcard bulk closure and alternate mutation budgets remain rejected |
+| [#12](https://github.com/psyberone/imitation-krab/issues/12) atomic claim submit-and-notify | Closed; implemented by `ad2cafa` as `claim-submit` |
+| [#19](https://github.com/psyberone/imitation-krab/issues/19) bounded held claim | Closed; implemented by `ad2cafa`; structured dependencies remain rejected |
+| [#16](https://github.com/psyberone/imitation-krab/issues/16) current-open inbox and capacity warnings | Closed; implemented by `d95d869` in v0.8.1 |
+| [#15](https://github.com/psyberone/imitation-krab/issues/15) route-cap incident parent | Closed; accepted sub-work is complete; cursor-driven or wildcard bulk closure and alternate mutation budgets remain rejected |
 
-When forge access is restored, create one issue for each R083 item, attach both
-to a 0.8.3 milestone, close the four stale issues with release references, and
-link the resulting issue numbers back into this document.
+The accepted work is tracked by [milestone
+0.8.3](https://github.com/psyberone/imitation-krab/milestone/5): R083-1 is
+[#21](https://github.com/psyberone/imitation-krab/issues/21) and R083-2 is
+[#22](https://github.com/psyberone/imitation-krab/issues/22).
 
 ## Parked inclusion candidates
 
