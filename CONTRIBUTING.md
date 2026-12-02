@@ -58,8 +58,9 @@ a merged release.
 
 The current lanes are:
 
-- `0.8.2` is the current tagged and deployed release branch.
-- `0.8.3` is the active bounded feature branch.
+- `0.8.3` is the current tagged and deployed release branch.
+- No later development lane is active; admit new work through a bounded issue
+  and release decision first.
 - `main` may contain integrated release work but carries no stability promise.
 
 Base maintenance work on the applicable stable release branch. Bring a stable

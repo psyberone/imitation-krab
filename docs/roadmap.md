@@ -16,13 +16,12 @@ not silently override a newer decision recorded here.
 
 | Lane | State | Purpose | Remaining release work |
 | --- | --- | --- | --- |
-| `v0.8.2` | Latest tagged GitHub release; deployed locally | Five Gates correctness, recovery, packaging, and CI remediation; schema remains 10 | Synchronize the landed commit and tag to GitLab |
-| `0.8.3` | Locally verified candidate | Opt-in sibling-container access and an official wheel release asset | Review, land, tag, publish the verified assets, and synchronize GitLab |
+| `v0.8.3` | Latest tagged GitHub release; deployed locally | Opt-in sibling-container access and an official wheel release asset; schema remains 10 | Synchronize the landed commit, branch, and tag to GitLab |
 
-The deployed server and system CLI currently run 0.8.2 at commit
-`a6871844bd982358e5b4ced75f393c7d5c75f438`. The GitHub branch is published and
-its required Python 3.11 and 3.14 checks pass. Deployment does not by itself
-make the commit a tagged release.
+The deployed server and system CLI run 0.8.3 from merge commit
+`19eae8ba451e42a898d9ececbe1c1826390989a8`. GitHub release `v0.8.3` contains
+the verified universal wheel and `SHA256SUMS`; the required Python 3.11 and
+3.14 checks pass.
 
 ## Landed guardrails retained from retired roadmaps
 
@@ -55,7 +54,7 @@ silently widened; it is not a second API specification.
 - [x] Merge the reviewed commit, tag `v0.8.2`, and publish the release notes.
 - [ ] Synchronize the landed commit and tag to GitLab.
 
-## Accepted 0.8.3 scope
+## Delivered 0.8.3 scope
 
 ### R083-1: explicit sibling-container server origin ([#21](https://github.com/psyberone/imitation-krab/issues/21))
 
@@ -89,7 +88,7 @@ workflow state, database column, or schema migration.
 Publish the existing universal distribution as an official release artifact;
 do not create a second client-only package.
 
-The `v0.8.3` GitHub release will contain:
+The `v0.8.3` GitHub release contains:
 
 - `imitation_krab-0.8.3-py3-none-any.whl`, built from the tagged tree; and
 - a `SHA256SUMS` entry for that wheel.
@@ -133,9 +132,11 @@ endpoint are not part of 0.8.3.
 - [x] Prove authenticated sibling-container access on a disposable Docker
   network, rejection when only either side opts in, and unchanged loopback
   access; remove all disposable Docker state afterward.
-- [ ] Complete independent review and land the candidate on `main`.
-- [ ] Tag `v0.8.3`, let the release workflow publish the wheel and checksum,
-  verify both assets, and deploy only after the operator's release window.
+- [x] Complete independent review and land the candidate on `main` as merge
+  commit `19eae8ba451e42a898d9ececbe1c1826390989a8`.
+- [x] Tag `v0.8.3`, let the release workflow publish the wheel and checksum,
+  verify both assets, take and integrity-check the pre-deploy backup, deploy,
+  and verify health plus an authenticated read.
 - [ ] Synchronize the landed commit, branch, and tag to GitLab.
 
 ## Tracker reconciliation
